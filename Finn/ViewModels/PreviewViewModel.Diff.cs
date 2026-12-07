@@ -1086,16 +1086,16 @@ namespace Finn.ViewModels
                 try
                 {
                     if (_secondaryCloseGen != openStartGen) return;
-                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    await Dispatcher.UIThread.InvokeAsync(async () =>
                     {
                         if (_secondaryCloseGen != openStartGen) return;
                         int page = Math.Clamp(requestPage1, 0,
                             Math.Max(0, docToInit.Pages.Count - 1));
                         secondaryRenderer!.ReleaseResources();
-                        secondaryRenderer.Initialize(docToInit, 1, page, ZOOM_LEVEL);
+                        await secondaryRenderer.InitializeAsync(docToInit, 1, page, ZOOM_LEVEL);
                         CurrentPage2 = page;
                         requestPage2 = page;
-                    }).GetTask().ConfigureAwait(false);
+                    }).ConfigureAwait(false);
                 }
                 finally { renderSemaphore.Release(); }
             }
@@ -1181,7 +1181,7 @@ namespace Finn.ViewModels
                 try
                 {
                     if (_secondaryCloseGen != openStartGen) return false;
-                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    await Dispatcher.UIThread.InvokeAsync(async () =>
                     {
                         if (_secondaryCloseGen != openStartGen) return;
                         if (secondaryFile == null || secondaryRenderer == null) return;
@@ -1190,11 +1190,11 @@ namespace Finn.ViewModels
                         secondaryRenderer.ReleaseResources();
                         if (secondaryRenderer.Bounds is { Width: > 0, Height: > 0 })
                         {
-                            secondaryRenderer.Initialize(secondaryFile, 1, page, ZOOM_LEVEL);
+                            await secondaryRenderer.InitializeAsync(secondaryFile, 1, page, ZOOM_LEVEL);
                             CurrentPage2 = page;
                             requestPage2 = page;
                         }
-                    }).GetTask().ConfigureAwait(false);
+                    }).ConfigureAwait(false);
                 }
                 finally { renderSemaphore.Release(); }
 

@@ -603,7 +603,10 @@ namespace MuPDFCore.MuPDFRenderer
             PageNumber = pageNumber;
 
             //Render the static canvas (which is used when the DynamicBitmaps are not available).
-            RenderFixedCanvas(resolutionMultiplier);
+            //This is the single most expensive step of initialization (a full-page native render),
+            //so it is offloaded to a thread-pool thread instead of blocking the caller (typically the
+            //UI thread) for the whole duration.
+            await Task.Run(() => RenderFixedCanvas(resolutionMultiplier));
 
             //Initialize the dynamic canvas.
             InitializeDynamicCanvas();
@@ -630,7 +633,29 @@ namespace MuPDFCore.MuPDFRenderer
         /// </summary>
         public void ReleaseResources()
         {
+            //Prevent any new rendering requests from being queued (all RenderDynamicCanvas() call
+            //sites outside of Initialize/ContinueInitialization are gated on this flag).
             IsViewerInitialized = false;
+
+            //The RenderDynamicCanvasInnerThread may currently be inside Renderer.Render(...), using
+            //the Renderer/Document/Context we are about to dispose below. Abort the in-progress
+            //render and then block until the inner thread has released the render mutex (i.e. it is
+            //no longer touching the renderer), so that disposal below cannot race with it.
+            if (RenderMutex != null)
+            {
+                try
+                {
+                    this.Renderer?.Abort();
+                }
+                catch
+                {
+                    //The renderer may already be in an invalid state (e.g. not yet started a render); ignore.
+                }
+
+                RenderMutex.WaitOne();
+                RenderMutex.ReleaseMutex();
+            }
+
             try
             {
                 this.StructuredTextPage?.Dispose();
@@ -663,6 +688,21 @@ namespace MuPDFCore.MuPDFRenderer
         {
             RendererDisposedHandle.Set();
             ReleaseResources();
+
+            //This is permanent teardown (unlike ReleaseResources, which Initialize can reverse), so
+            //the cached canvas bitmaps will not be reused again: dispose them now instead of relying
+            //on the GC finalizer to release their native pixel buffers.
+            this.FixedCanvasBitmap?.Dispose();
+            this.FixedCanvasBitmap = null;
+
+            if (this.DynamicBitmaps != null)
+            {
+                foreach (WriteableBitmap bitmap in this.DynamicBitmaps)
+                {
+                    bitmap?.Dispose();
+                }
+                this.DynamicBitmaps = null;
+            }
         }
 
 
@@ -825,7 +865,10 @@ namespace MuPDFCore.MuPDFRenderer
             {
                 if (FixedCanvasBitmap.PixelSize.Width != targetSize.Width || FixedCanvasBitmap.PixelSize.Height != targetSize.Height)
                 {
+                    // Dispose the old bitmap before replacing it, otherwise its native pixel buffer leaks.
+                    WriteableBitmap oldBitmap = FixedCanvasBitmap;
                     FixedCanvasBitmap = new WriteableBitmap(new PixelSize(targetSize.Width, targetSize.Height), new Vector(72, 72), Avalonia.Platform.PixelFormat.Rgba8888, AlphaFormat.Unpremul);
+                    oldBitmap.Dispose();
                 }
             }
 
@@ -855,10 +898,20 @@ namespace MuPDFCore.MuPDFRenderer
 
             if (DynamicBitmaps == null || DynamicBitmaps.Length != RenderThreadCount)
             {
+                // Dispose any previously allocated bitmaps before replacing the array, otherwise
+                // their native pixel buffers leak.
+                WriteableBitmap[] oldBitmaps = DynamicBitmaps;
                 DynamicBitmaps = new WriteableBitmap[RenderThreadCount];
                 for (int i = 0; i < splitSizes.Length; i++)
                 {
                     DynamicBitmaps[i] = new WriteableBitmap(new PixelSize(splitSizes[i].Width, splitSizes[i].Height), new Vector(72, 72), Avalonia.Platform.PixelFormat.Rgba8888, AlphaFormat.Unpremul);
+                }
+                if (oldBitmaps != null)
+                {
+                    for (int i = 0; i < oldBitmaps.Length; i++)
+                    {
+                        oldBitmaps[i]?.Dispose();
+                    }
                 }
             }
             else
@@ -867,7 +920,10 @@ namespace MuPDFCore.MuPDFRenderer
                 {
                     if (DynamicBitmaps[i].PixelSize.Width != splitSizes[i].Width || DynamicBitmaps[i].PixelSize.Height != splitSizes[i].Height)
                     {
+                        // Dispose the stale tile bitmap before replacing it, otherwise it leaks.
+                        WriteableBitmap oldBitmap = DynamicBitmaps[i];
                         DynamicBitmaps[i] = new WriteableBitmap(new PixelSize(splitSizes[i].Width, splitSizes[i].Height), new Vector(72, 72), Avalonia.Platform.PixelFormat.Rgba8888, AlphaFormat.Unpremul);
+                        oldBitmap.Dispose();
                     }
                 }
             }

@@ -64,6 +64,8 @@ public class AnnotatedPDFRenderer : PDFRenderer
 
     // ── Cached rendering resources (avoid per-frame allocations) ────────
     private readonly List<TextOverlayDrawOp.TextItem> _textItemPool = new(64);
+    // Reused across Render() calls to avoid allocating a new list every frame
+    private readonly List<(int Z, object Item, AnnotationLayer Layer)> _annotationScratch = new(64);
     // Double-buffered snapshot list: alternates between two pre-allocated lists
     // so the render thread reads one while the UI thread populates the other.
     private List<TextOverlayDrawOp.TextItem> _textSnapshotA = new(64);
@@ -5059,7 +5061,8 @@ public class AnnotatedPDFRenderer : PDFRenderer
 
         // Collect all annotations from all visible layers into a single list sorted by ZIndex
         // so that cross-type z-ordering (e.g. text behind shape) works correctly.
-        var allAnnotations = new List<(int Z, object Item, AnnotationLayer Layer)>();
+        var allAnnotations = _annotationScratch;
+        allAnnotations.Clear();
         foreach (var layer in Layers)
         {
             if (!layer.IsVisible) continue;

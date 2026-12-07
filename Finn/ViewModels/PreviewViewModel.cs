@@ -1152,7 +1152,7 @@ namespace Finn.ViewModels
 
             await DisposeCurrentDocumentAsync(CancellationToken.None).ConfigureAwait(false);
 
-            await Dispatcher.UIThread.InvokeAsync(() =>
+            await Dispatcher.UIThread.InvokeAsync(async () =>
             {
                 var wbContext = new MuPDFContext();
                 var wbDoc = new MuPDFDocument(wbContext, BlankA4Pdf, InputFileTypes.PDF);
@@ -1184,13 +1184,13 @@ namespace Finn.ViewModels
                 if (mainRenderer != null)
                 {
                     mainRenderer.ReleaseResources();
-                    mainRenderer.Initialize(MainPreviewFile, 1, 0, ZOOM_LEVEL);
+                    await mainRenderer.InitializeAsync(MainPreviewFile, 1, 0, ZOOM_LEVEL);
                     mainRenderer.IsVisible = true;
                     mainRenderer.InvalidateVisual();
                 }
 
                 FileWorkerBusy = false;
-            }).GetTask().ConfigureAwait(false);
+            }).ConfigureAwait(false);
         }
         #endregion
 
@@ -1403,7 +1403,7 @@ namespace Finn.ViewModels
                         return;
                     }
 
-                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    await Dispatcher.UIThread.InvokeAsync(async () =>
                     {
                         // --- Release old renderer resources BEFORE disposing old context ---
                         // ReleaseResources disposes StructuredTextPage (which holds MuPDFFont
@@ -1453,7 +1453,7 @@ namespace Finn.ViewModels
                         // if a newer request arrived while queued for the UI thread.
                         if (mainRenderer != null && !IsStale(myGeneration))
                         {
-                            mainRenderer.Initialize(MainPreviewFile!, 1, desired, ZOOM_LEVEL);
+                            await mainRenderer.InitializeAsync(MainPreviewFile!, 1, desired, ZOOM_LEVEL);
                             mainRenderer.IsVisible = true;
                             SetSearchResults();
                             CurrentPage1 = desired;
@@ -1466,12 +1466,12 @@ namespace Finn.ViewModels
                         {
                             requestPage2 = desired + 1;
                             OnPropertyChanged(nameof(RequestPage2));
-                            secondaryRenderer.Initialize(MainPreviewFile!, 1, requestPage2, ZOOM_LEVEL);
+                            await secondaryRenderer.InitializeAsync(MainPreviewFile!, 1, requestPage2, ZOOM_LEVEL);
                             secondaryRenderer.IsVisible = true;
                             SetSecondarySearchResults();
                             CurrentPage2 = requestPage2;
                         }
-                    }).GetTask().ConfigureAwait(false);
+                    }).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -2026,7 +2026,7 @@ namespace Finn.ViewModels
                     targetPage = RequestPage1;
                 if (!PageInRange(targetPage) || FileWorkerBusy) return;
 
-                await Dispatcher.UIThread.InvokeAsync(() =>
+                await Dispatcher.UIThread.InvokeAsync(async () =>
                 {
                     if (mainRenderer?.HighlightedRegions != null)
                         mainRenderer.HighlightedRegions = null!;
@@ -2048,7 +2048,7 @@ namespace Finn.ViewModels
                                 return;
 
                             mainRenderer.ReleaseResources();
-                            mainRenderer.Initialize(MainPreviewFile, 1, targetPage, ZOOM_LEVEL);
+                            await mainRenderer.InitializeAsync(MainPreviewFile, 1, targetPage, ZOOM_LEVEL);
                             if (SearchPages?.Count > 0) SetSearchResults();
                             CurrentPage1 = targetPage;
                         }
@@ -2058,7 +2058,7 @@ namespace Finn.ViewModels
                         logger?.LogError(nre, "NullReference in SetMainPageAsync UI invoke");
                         Finn.Utils.ErrorLogger.Log(nre, "SetMainPageAsync.UI");
                     }
-                }).GetTask().ConfigureAwait(false);
+                }).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -2090,7 +2090,7 @@ namespace Finn.ViewModels
                 inRange = DualFileMode ? PageInRange2(targetPage) : PageInRange(targetPage);
                 if (!inRange || FileWorkerBusy) return;
 
-                await Dispatcher.UIThread.InvokeAsync(() =>
+                await Dispatcher.UIThread.InvokeAsync(async () =>
                 {
                     if (secondaryRenderer?.HighlightedRegions != null)
                         secondaryRenderer.HighlightedRegions = null!;
@@ -2109,7 +2109,7 @@ namespace Finn.ViewModels
                             if (secondaryRenderer.Bounds.Width > 0 && secondaryRenderer.Bounds.Height > 0)
                             {
                                 secondaryRenderer.ReleaseResources();
-                                secondaryRenderer.Initialize(doc, 1, targetPage, ZOOM_LEVEL);
+                                await secondaryRenderer.InitializeAsync(doc, 1, targetPage, ZOOM_LEVEL);
                                 if (!DualFileMode && SearchPages?.Count > 0) SetSecondarySearchResults();
                                 CurrentPage2 = targetPage;
                             }
@@ -2120,7 +2120,7 @@ namespace Finn.ViewModels
                         logger?.LogError(nre, "NullReference in SetSecondaryPageAsync UI invoke");
                         Finn.Utils.ErrorLogger.Log(nre, "SetSecondaryPageAsync.UI");
                     }
-                }).GetTask().ConfigureAwait(false);
+                }).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -2162,7 +2162,7 @@ namespace Finn.ViewModels
                                 secInRange = DualFileMode ? PageInRange2(page2) : PageInRange(page2);
                                 if ((!mainInRange && !secInRange) || FileWorkerBusy) return;
 
-                                await Dispatcher.UIThread.InvokeAsync(() =>
+                                await Dispatcher.UIThread.InvokeAsync(async () =>
                                 {
                                     // -- Main page --
                                     if (mainInRange && mainRenderer != null && MainPreviewFile != null)
@@ -2175,7 +2175,7 @@ namespace Finn.ViewModels
                                             try
                                             {
                                                 mainRenderer.ReleaseResources();
-                                                mainRenderer.Initialize(MainPreviewFile, 1, page1, ZOOM_LEVEL);
+                                                await mainRenderer.InitializeAsync(MainPreviewFile, 1, page1, ZOOM_LEVEL);
                                                 if (SearchPages?.Count > 0) SetSearchResults();
                                                 CurrentPage1 = page1;
                                             }
@@ -2204,7 +2204,7 @@ namespace Finn.ViewModels
                                                 if (secondaryRenderer.Bounds.Width > 0 && secondaryRenderer.Bounds.Height > 0)
                                                 {
                                                     secondaryRenderer.ReleaseResources();
-                                                    secondaryRenderer.Initialize(doc, 1, page2, ZOOM_LEVEL);
+                                                    await secondaryRenderer.InitializeAsync(doc, 1, page2, ZOOM_LEVEL);
                                                     if (!DualFileMode && SearchPages?.Count > 0) SetSecondarySearchResults();
                                                     CurrentPage2 = page2;
                                                 }
@@ -2216,7 +2216,7 @@ namespace Finn.ViewModels
                                             Finn.Utils.ErrorLogger.Log(nre, "SetLinkedPagesAsync.secondary");
                                         }
                                     }
-                                }).GetTask().ConfigureAwait(false);
+                                }).ConfigureAwait(false);
                             }
                             catch (Exception ex)
                             {
