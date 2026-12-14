@@ -1,3 +1,4 @@
+using System;
 using System.Text.Json.Serialization;
 
 namespace Finn.Model
@@ -8,8 +9,24 @@ namespace Finn.Model
     /// </summary>
     public class GroupData
     {
+        /// <summary>Stable identity used by shared-group manifests.</summary>
+        public Guid Id { get; set; } = Guid.NewGuid();
+
         /// <summary>Display name. Also the key referenced by <see cref="ProjectData.Parent"/>.</summary>
         public string Name { get; set; } = string.Empty;
+
+        /// <summary>Path to the shared-group manifest. Set only on the shared root group.</summary>
+        public string? SharedPath { get; set; }
+
+        /// <summary>SHA-256 revision of the last group manifest synchronized locally.</summary>
+        public string? LastSyncedRevision { get; set; }
+
+        /// <summary>True when this machine created the shared group.</summary>
+        public bool IsOriginalOwner { get; set; }
+
+        /// <summary>True when this group is linked to a shared manifest.</summary>
+        [JsonIgnore]
+        public bool IsShared => !string.IsNullOrWhiteSpace(SharedPath);
 
         /// <summary>
         /// Name of the parent group, or null/empty for a top-level group.

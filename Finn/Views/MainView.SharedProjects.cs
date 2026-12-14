@@ -22,6 +22,7 @@ public partial class MainView
 #region Shared Projects
 
     private TreeNodeData? _lastRightClickedNode;
+    private GroupData? _contextMenuGroup;
     /// <summary>
     /// The project resolved from the right-clicked node, used only for context-menu display.
     /// Never assigned to CurrentProject; keeps right-click purely read-only.
@@ -37,7 +38,8 @@ public partial class MainView
     {
         // Clear state from any previous right-click before capturing the new one.
         _lastRightClickedNode = null;
-        _contextMenuProject   = null;
+        _contextMenuProject = null;
+        _contextMenuGroup = null;
 
         if (sender is Control control && control.DataContext is TreeNodeData node)
         {
@@ -45,6 +47,10 @@ public partial class MainView
             _contextMenuProject = node.Tag == "All Types"
                 ? _ctx.Storage.StoredProjects.FirstOrDefault(p => p.Namn == node.Header)
                 : null;
+            _contextMenuGroup = node.Tag is "Group" or "Subgroup"
+                ? _ctx.Storage.ProjectGroups.FirstOrDefault(g => g.Id == node.GroupId)
+                : null;
+            _contextMenuGroup = ResolveSharedGroupRoot(_contextMenuGroup);
         }
     }
 
@@ -65,6 +71,10 @@ public partial class MainView
             _contextMenuProject = _lastRightClickedNode?.Tag == "All Types"
                 ? _ctx.Storage.StoredProjects.FirstOrDefault(p => p.Namn == _lastRightClickedNode.Header)
                 : null;
+            _contextMenuGroup = _lastRightClickedNode?.Tag is "Group" or "Subgroup"
+                ? _ctx.Storage.ProjectGroups.FirstOrDefault(g => g.Id == _lastRightClickedNode.GroupId)
+                : null;
+            _contextMenuGroup = ResolveSharedGroupRoot(_contextMenuGroup);
         }
 
         string tag = _lastRightClickedNode?.Tag ?? string.Empty;
@@ -78,7 +88,7 @@ public partial class MainView
         bool isSuperuser    = _ctx.UI.SuperuserMode;
 
         bool showProjectActions = isProjectNode;
-        bool showShareActions   = isSuperuser && isProjectNode;
+        bool showShareActions   = isSuperuser && (isProjectNode || isAnyGroup);
 
         foreach (var child in menu.Items)
         {
@@ -112,21 +122,27 @@ public partial class MainView
                     {
                         foreach (var shareChild in mi.Items)
                         {
-                            if (shareChild is MenuItem shareItem)
+                            if (shareChild is Separator shareSeparator && shareSeparator.Name == "GroupSyncSeparator")
+                            {
+                                shareSeparator.IsVisible = isAnyGroup;
+                            }
+                            else if (shareChild is MenuItem shareItem)
                             {
                                 shareItem.IsVisible = shareItem.Name switch
                                 {
-                                    // Import doesn't need a project selected — always available to superusers.
-                                    "ImportSharedMenuItem"   => isSuperuser,
-                                    // All other share actions require a project node.
-                                    "MakeSharedMenuItem"     => showShareActions && !isShared,
-                                    "PushMenuItem"           => showShareActions && isShared && !isViewer,
-                                    "PullMenuItem"           => showShareActions && isShared,
-                                    // Sharing settings only for the original owner of a shared project.
-                                    "ShareSettingsMenuItem"  => showShareActions && isShared && (_contextMenuProject?.IsOriginalOwner == true),
-                                    "UnshareMenuItem"        => showShareActions && isShared,
-                                    "RestoreBackupMenuItem"  => showShareActions && isShared,
-                                    _                        => true
+                                    "ImportSharedMenuItem" => isSuperuser,
+                                    "ImportSharedGroupMenuItem" => isSuperuser,
+                                    "MakeSharedMenuItem" => showShareActions && isProjectNode && !isShared,
+                                    "PushMenuItem" => showShareActions && isProjectNode && isShared && !isViewer,
+                                    "PullMenuItem" => showShareActions && isProjectNode && isShared,
+                                    "ShareSettingsMenuItem" => showShareActions && isProjectNode && isShared && (_contextMenuProject?.IsOriginalOwner == true),
+                                    "UnshareMenuItem" => showShareActions && isProjectNode && isShared,
+                                    "RestoreBackupMenuItem" => showShareActions && isProjectNode && isShared,
+                                    "MakeGroupSharedMenuItem" => showShareActions && isAnyGroup && _contextMenuGroup?.IsShared != true,
+                                    "PushGroupMenuItem" => showShareActions && isAnyGroup && _contextMenuGroup?.IsShared == true && _ctx.CanPushSharedGroup(_contextMenuGroup),
+                                    "PullGroupMenuItem" => showShareActions && isAnyGroup && _contextMenuGroup?.IsShared == true,
+                                    "UnshareGroupMenuItem" => showShareActions && isAnyGroup && _contextMenuGroup?.IsShared == true,
+                                    _ => true
                                 };
                             }
                         }
@@ -138,8 +154,8 @@ public partial class MainView
 
     private async void OnMakeProjectShared(object? sender, RoutedEventArgs e)
     {
-        var topLevel = (TopLevel)ParentWindow;
-        if (topLevel == null) return;
+        var project = _contextMenuProject;
+        if (ParentWindow is not TopLevel topLevel || project == null) return;
 
         var window = topLevel as MainWindow;
         if (window == null) return;
@@ -155,38 +171,51 @@ public partial class MainView
 
         string serverFolder = folders[0].Path.LocalPath;
 
-        // Link the project to the shared path first
-        _ctx.MakeProjectShared(serverFolder);
+        _ctx.MakeProjectShared(project, serverFolder);
 
         // Let the owner choose the sharing mode before the first push
         var settingsDia = new Finn.Dialogs.xShareSettingsDia();
         _ctx.ConfigureWindow(settingsDia, window);
-        settingsDia.SetCurrentMode(_ctx.CurrentProject!.OneWayShare);
+        settingsDia.SetCurrentMode(project.OneWayShare);
         await settingsDia.ShowDialog(window);
 
         if (!settingsDia.Confirmed)
         {
             // User cancelled — undo the shared link
-            _ctx.UnshareProject();
+            _ctx.UnshareProject(project);
             return;
         }
 
-        _ctx.SetSharingMode(settingsDia.OneWayShare);
+        _ctx.SetSharingMode(project, settingsDia.OneWayShare);
 
         // Now show the push confirmation
         var pushDia = new Finn.Dialogs.xSharedPushDia();
         _ctx.ConfigureWindow(pushDia, window);
+        string expectedRevision;
+        try
+        {
+            expectedRevision = MainViewModel.GetSharedFileRevision(project.SharedPath!);
+        }
+        catch (Exception ex)
+        {
+            _ctx.LogAndNotify(ex, "Read shared project revision");
+            _ctx.UnshareProject(project);
+            return;
+        }
+        string? conflict = _ctx.CheckPushConflict(project);
+        if (conflict != null)
+            pushDia.SetWarning(conflict);
         await pushDia.ShowDialog(window);
 
         if (pushDia.Confirmed)
         {
-            _ctx.PushProjectFiltered();
+            _ctx.PushProjectFiltered(project, expectedRevision);
             _ctx.BuildTreeData();
         }
         else
         {
             // User cancelled push — undo the shared link
-            _ctx.UnshareProject();
+            _ctx.UnshareProject(project);
         }
     }
 
@@ -212,45 +241,54 @@ public partial class MainView
 
     private async void OnPushProject(object? sender, RoutedEventArgs e)
     {
-        if (_ctx.CurrentProject?.SharedPath == null) return;
-        if (_ctx.CurrentProject.IsViewer) return;
+        var project = _contextMenuProject;
+        if (project?.SharedPath == null || project.IsViewer) return;
 
         var window = ParentWindow;
         if (window == null) return;
 
         var dialog = new Finn.Dialogs.xSharedPushDia();
         _ctx.ConfigureWindow(dialog, window);
+        string expectedRevision;
+        try
+        {
+            expectedRevision = MainViewModel.GetSharedFileRevision(project.SharedPath);
+        }
+        catch (Exception ex)
+        {
+            _ctx.LogAndNotify(ex, "Read shared project revision");
+            return;
+        }
 
-        // Check for server-side changes since last push
-        string? conflict = _ctx.CheckPushConflict();
+        // Check for server-side changes since last sync
+        string? conflict = _ctx.CheckPushConflict(project);
         if (conflict != null)
             dialog.SetWarning(conflict);
-
-        // Hint when server is already up to date (no local changes)
-        if (_ctx.CurrentProject.SharedSyncStatus == SharedSyncState.InSync)
+        else if (project.SharedSyncStatus == SharedSyncState.InSync)
             dialog.SetWarning("Server is already up to date with your local copy.");
 
         await dialog.ShowDialog(window);
 
         if (dialog.Confirmed)
-            _ctx.PushProjectFiltered();
+            _ctx.PushProjectFiltered(project, expectedRevision);
     }
 
     private async void OnShareSettings(object? sender, RoutedEventArgs e)
     {
-        if (_ctx.CurrentProject == null || !_ctx.CurrentProject.IsOriginalOwner) return;
+        var project = _contextMenuProject;
+        if (project == null || !project.IsOriginalOwner) return;
 
         var window = ParentWindow;
         if (window == null) return;
 
         var dialog = new Finn.Dialogs.xShareSettingsDia();
         _ctx.ConfigureWindow(dialog, window);
-        dialog.SetCurrentMode(_ctx.CurrentProject.OneWayShare);
+        dialog.SetCurrentMode(project.OneWayShare);
         await dialog.ShowDialog(window);
 
         if (!dialog.Confirmed) return;
 
-        _ctx.SetSharingMode(dialog.OneWayShare);
+        _ctx.SetSharingMode(project, dialog.OneWayShare);
 
         string modeLabel = dialog.OneWayShare ? "one-way" : "collaborative";
         _ctx.PreviewVM.StatusMessage = $"Sharing mode set to {modeLabel}. Push to apply for other users.";
@@ -258,24 +296,25 @@ public partial class MainView
 
     private async void OnPullProject(object? sender, RoutedEventArgs e)
     {
-        if (_ctx.CurrentProject?.SharedPath == null) return;
+        var project = _contextMenuProject;
+        if (project?.SharedPath == null) return;
 
         var window = ParentWindow;
         if (window == null) return;
 
         // Read the server copy for diffing
-        var serverProject = MainViewModel.ReadServerProject(_ctx.CurrentProject.SharedPath);
-        if (serverProject == null)
+        var (serverProject, serverRevision) = MainViewModel.ReadServerProjectSnapshot(project.SharedPath);
+        if (serverProject == null || serverRevision == null)
         {
-            string msg = File.Exists(_ctx.CurrentProject.SharedPath)
+            string msg = File.Exists(project.SharedPath)
                 ? "Pull failed: could not parse server file"
-                : $"Pull failed: server file not found at {_ctx.CurrentProject.SharedPath}";
+                : $"Pull failed: server file not found at {project.SharedPath}";
             _ctx.PreviewVM.StatusMessage = msg;
             return;
         }
 
         // Build and show diff
-        var entries = _ctx.BuildPullDiff(_ctx.CurrentProject, serverProject);
+        var entries = _ctx.BuildPullDiff(project, serverProject);
         string summary = MainViewModel.BuildPullSummary(entries);
 
         var dialog = new Finn.Dialogs.xSharedPullDia();
@@ -284,26 +323,27 @@ public partial class MainView
         dialog.RequestedThemeVariant = window.ActualThemeVariant;
         dialog.SetDiff(entries, summary);
 
-        if (_ctx.CurrentProject.IsViewer)
+        if (project.IsViewer)
             dialog.SetViewerMode();
 
         await dialog.ShowDialog(window);
 
         if (dialog.Confirmed)
-            _ctx.MergeProject(serverProject, dialog.KeepLocalEntries);
+            _ctx.MergeProject(project, serverProject, dialog.KeepLocalEntries, serverRevision);
     }
 
     private async void OnUnshareProject(object? sender, RoutedEventArgs e)
     {
-        var window = ParentWindow;
-        if (window == null) return;
+        var project = _contextMenuProject;
+        if (project == null || ParentWindow == null) return;
 
         var dialog = new Finn.Dialogs.xMessageDia();
-        _ctx.ConfigureWindow(dialog, window);
+        _ctx.ConfigureWindow(dialog, ParentWindow);
         dialog.SetMessage("This will make the project local-only. You can re-import the shared copy later.");
-        await dialog.ShowDialog(window);
+        await dialog.ShowDialog(ParentWindow);
 
-        _ctx.UnshareProject();
+        if (dialog.Confirmed)
+            _ctx.UnshareProject(project);
     }
 
     private async void OnRestoreBackup(object? sender, RoutedEventArgs e)
@@ -321,6 +361,122 @@ public partial class MainView
 
         if (dialog.Confirmed && !string.IsNullOrEmpty(dialog.SelectedBackupPath))
             _ctx.RestoreFromBackup(dialog.SelectedBackupPath);
+    }
+
+    private GroupData? ResolveSharedGroupRoot(GroupData? group)
+    {
+        if (group == null || group.IsShared || string.IsNullOrEmpty(group.ParentGroup))
+            return group;
+
+        var parent = _ctx.Storage.ProjectGroups.FirstOrDefault(candidate =>
+            candidate.Name == group.ParentGroup && candidate.Category == group.Category);
+        return parent?.IsShared == true ? parent : group;
+    }
+
+    private async void OnMakeGroupShared(object? sender, RoutedEventArgs e)
+    {
+        var group = _contextMenuGroup;
+        if (group == null || ParentWindow is not TopLevel topLevel) return;
+
+        var folders = await topLevel.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+        {
+            Title = "Select shared group folder",
+            AllowMultiple = false
+        });
+        if (folders.Count == 0) return;
+
+        if (!_ctx.MakeGroupShared(group, folders[0].Path.LocalPath)) return;
+
+        var settingsDia = new Finn.Dialogs.xShareSettingsDia();
+        _ctx.ConfigureWindow(settingsDia, ParentWindow);
+        bool currentMode = _ctx.Storage.StoredProjects
+            .FirstOrDefault(project => project.SharedGroupId == group.Id)?.OneWayShare ?? true;
+        settingsDia.SetCurrentMode(currentMode);
+        await settingsDia.ShowDialog(ParentWindow);
+        if (!settingsDia.Confirmed)
+        {
+            _ctx.UnshareGroup(group);
+            return;
+        }
+        _ctx.SetGroupSharingMode(group, settingsDia.OneWayShare);
+
+        var dialog = new Finn.Dialogs.xSharedGroupSyncDia();
+        _ctx.ConfigureWindow(dialog, ParentWindow);
+        dialog.SetItems($"Share '{group.Name}'", "Share & Push", _ctx.GetGroupPushItems(group));
+        await dialog.ShowDialog(ParentWindow);
+
+        if (dialog.Confirmed)
+            _ctx.PushSharedGroup(group, dialog.SelectedItems);
+        else
+            _ctx.UnshareGroup(group);
+    }
+
+    private async void OnUnshareGroup(object? sender, RoutedEventArgs e)
+    {
+        var group = _contextMenuGroup;
+        if (group == null || ParentWindow == null) return;
+
+        var dialog = new Finn.Dialogs.xMessageDia();
+        _ctx.ConfigureWindow(dialog, ParentWindow);
+        dialog.SetMessage("This will unlink the group and its projects on this computer. The shared server files will not be deleted.");
+        await dialog.ShowDialog(ParentWindow);
+        if (dialog.Confirmed)
+            _ctx.UnshareGroup(group);
+    }
+
+    private async void OnImportSharedGroup(object? sender, RoutedEventArgs e)
+    {
+        if (ParentWindow is not TopLevel topLevel) return;
+
+        var indexType = new FilePickerFileType("Finn Shared Group") { Patterns = ["*.finn-group.json"] };
+        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Import shared group",
+            AllowMultiple = false,
+            FileTypeFilter = [indexType]
+        });
+        if (files.Count > 0)
+            _ctx.ImportSharedGroup(files[0].Path.LocalPath);
+    }
+
+    private async void OnPushGroup(object? sender, RoutedEventArgs e)
+    {
+        var group = _contextMenuGroup;
+        if (group == null || ParentWindow == null) return;
+
+        var dialog = new Finn.Dialogs.xSharedGroupSyncDia();
+        _ctx.ConfigureWindow(dialog, ParentWindow);
+        dialog.SetItems($"Push '{group.Name}'", "Push Selected", _ctx.GetGroupPushItems(group));
+        await dialog.ShowDialog(ParentWindow);
+        if (dialog.Confirmed)
+            _ctx.PushSharedGroup(group, dialog.SelectedItems);
+    }
+
+    private async void OnPullGroup(object? sender, RoutedEventArgs e)
+    {
+        var group = _contextMenuGroup;
+        if (group == null || ParentWindow == null) return;
+
+        string expectedManifestRevision;
+        try
+        {
+            expectedManifestRevision = MainViewModel.GetSharedFileRevision(group.SharedPath!);
+        }
+        catch (Exception ex)
+        {
+            _ctx.LogAndNotify(ex, "Read shared group index revision");
+            return;
+        }
+        var items = _ctx.GetGroupPullItems(group);
+        if (string.IsNullOrWhiteSpace(group.SharedPath) || !File.Exists(group.SharedPath))
+            return;
+
+        var dialog = new Finn.Dialogs.xSharedGroupSyncDia();
+        _ctx.ConfigureWindow(dialog, ParentWindow);
+        dialog.SetItems($"Pull '{group.Name}'", "Pull Selected", items);
+        await dialog.ShowDialog(ParentWindow);
+        if (dialog.Confirmed)
+            _ctx.PullSharedGroup(group, dialog.SelectedItems, expectedManifestRevision);
     }
 
     #endregion

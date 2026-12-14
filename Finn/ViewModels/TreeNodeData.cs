@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Media;
 using Finn.Converters;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
@@ -31,6 +32,7 @@ namespace Finn.ViewModels
         /// Used to look up the GroupData record when context menu actions are invoked.
         /// </summary>
         public string? GroupName { get; init; }
+        public Guid? GroupId { get; init; }
 
         private bool _isExpanded;
         public bool IsExpanded

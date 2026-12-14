@@ -7,6 +7,8 @@ namespace Finn.Dialogs;
 
 public partial class xMessageDia : Window
 {
+    public bool Confirmed { get; private set; }
+
     public xMessageDia()
     {
         InitializeComponent();
@@ -20,10 +22,13 @@ public partial class xMessageDia : Window
         MessageLabel.Text = message;
     }
 
-    private void OnClose(object sender, RoutedEventArgs e)
+    private void OnClose(object? sender, RoutedEventArgs e)
     {
-        this.Close();
+        Confirmed = true;
+        Close();
     }
+
+    private void OnCancel(object? sender, RoutedEventArgs e) => Close();
 
     private void CloseKey(object sender, KeyEventArgs e)
     {

@@ -69,7 +69,7 @@ namespace Finn.ViewModels
                 SetDefaultType();
 
                 Calendar = new CalendarViewModel(() => UI);
-                Calendar.DataChanged += () => MarkDirty();
+                Calendar.DataChanged += () => MarkDirty(false);
                 Calendar.StatusMessageRequested += message => PreviewVM.StatusMessage = message;
                 Collections = new CollectionsViewModel(
                     () => Storage,
@@ -495,18 +495,22 @@ namespace Finn.ViewModels
                 set { _isDirty = value; OnPropertyChanged(nameof(IsDirty)); }
             }
 
-            public void MarkDirty()
+            public void MarkDirty() => MarkDirty(true);
+
+            public void MarkDirty(bool localSharedProjectChanged)
             {
                 IsDirty = true;
-                // Flag the current shared project as locally ahead so
-                // the tree icon hints that a push may be needed.
-                // Only triggers a tree rebuild on the InSync→LocalAhead
-                // transition, not on every subsequent MarkDirty call.
-                // Viewers never push, so don't flag them as locally ahead.
-                if (currentProject is { IsShared: true, IsViewer: false, SharedSyncStatus: SharedSyncState.InSync })
+                if (localSharedProjectChanged && currentProject is { IsShared: true, IsViewer: false })
                 {
-                    currentProject.SharedSyncStatus = SharedSyncState.LocalAhead;
-                    BuildTreeData();
+                    currentProject.HasUnpublishedChanges = true;
+                    SharedSyncState nextState = currentProject.SharedSyncStatus == SharedSyncState.ServerAhead
+                        ? SharedSyncState.Conflicted
+                        : SharedSyncState.LocalAhead;
+                    if (currentProject.SharedSyncStatus != nextState)
+                    {
+                        currentProject.SharedSyncStatus = nextState;
+                        BuildTreeData();
+                    }
                 }
             }
 

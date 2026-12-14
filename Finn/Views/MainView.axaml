@@ -2074,7 +2074,23 @@
 											<MenuItem Name="RestoreBackupMenuItem" Header="Restore Backup…" Click="OnRestoreBackup">
 												<MenuItem.Icon><ic:SymbolIcon Symbol="History"/></MenuItem.Icon>
 											</MenuItem>
-									</MenuItem>
+											<Separator Name="GroupSyncSeparator"/>
+											<MenuItem Name="MakeGroupSharedMenuItem" Header="Share Group…" Click="OnMakeGroupShared">
+												<MenuItem.Icon><ic:SymbolIcon Symbol="People"/></MenuItem.Icon>
+											</MenuItem>
+											<MenuItem Name="ImportSharedGroupMenuItem" Header="Import Shared Group…" Click="OnImportSharedGroup">
+												<MenuItem.Icon><ic:SymbolIcon Symbol="CloudArrowDown"/></MenuItem.Icon>
+											</MenuItem>
+											<MenuItem Name="PushGroupMenuItem" Header="Push Group to Server" Click="OnPushGroup">
+												<MenuItem.Icon><ic:SymbolIcon Symbol="ArrowUpload"/></MenuItem.Icon>
+											</MenuItem>
+											<MenuItem Name="PullGroupMenuItem" Header="Pull Group from Server" Click="OnPullGroup">
+												<MenuItem.Icon><ic:SymbolIcon Symbol="ArrowDownload"/></MenuItem.Icon>
+											</MenuItem>
+											<MenuItem Name="UnshareGroupMenuItem" Header="Make Group Local" Click="OnUnshareGroup">
+												<MenuItem.Icon><ic:SymbolIcon Symbol="PersonDelete"/></MenuItem.Icon>
+											</MenuItem>
+										</MenuItem>
 									<MenuItem Name="ExportProjectMenuItem" Header="Export" Click="OnExportProjectZip">
 											<MenuItem.Icon><ic:SymbolIcon Symbol="DocumentArrowDown"/></MenuItem.Icon>
 										</MenuItem>

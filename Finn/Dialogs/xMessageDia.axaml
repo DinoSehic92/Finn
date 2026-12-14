@@ -23,7 +23,7 @@
 				<TextBlock Name="MessageLabel" VerticalAlignment="Center" HorizontalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center" MaxWidth="320"/>
 			 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8" Margin="0,8,0,16">
 					<Button Name="CloseButton" HotKey="Enter" Classes="accent" Content="Accept" Width="80" Click="OnClose"/>
-				   <Button Name="MessageCancel" Content="Cancel" Width="80" Classes="normal" Click="OnClose"/>
+				   <Button Name="MessageCancel" Content="Cancel" Width="80" Classes="normal" Click="OnCancel"/>
 				</StackPanel>
 			</StackPanel>
 		</Grid>

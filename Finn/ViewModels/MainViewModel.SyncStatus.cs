@@ -992,16 +992,24 @@ namespace Finn.ViewModels
                     if (!File.Exists(project.SharedPath))
                         return SharedSyncState.ServerMissing;
 
-                    if (project.LastPushedUtc == null)
-                        return SharedSyncState.ServerAhead;
+                    bool serverChanged;
+                    if (project.LastSyncedRevision != null)
+                    {
+                        serverChanged = GetSharedFileRevision(project.SharedPath) != project.LastSyncedRevision;
+                    }
+                    else
+                    {
+                        if (project.LastPushedUtc == null)
+                            return SharedSyncState.ServerAhead;
 
-                    var serverModified = File.GetLastWriteTimeUtc(project.SharedPath);
-                    bool serverChanged = serverModified > project.LastPushedUtc.Value.AddSeconds(5);
+                        var serverModified = File.GetLastWriteTimeUtc(project.SharedPath);
+                        serverChanged = serverModified > project.LastPushedUtc.Value.AddSeconds(5);
+                    }
 
                     if (project.IsViewer)
                         return serverChanged ? SharedSyncState.ServerAhead : SharedSyncState.InSync;
 
-                    bool localDirty = project.SharedSyncStatus is SharedSyncState.LocalAhead
+                    bool localDirty = project.HasUnpublishedChanges || project.SharedSyncStatus is SharedSyncState.LocalAhead
                                                                or SharedSyncState.Conflicted;
 
                     if (serverChanged && localDirty) return SharedSyncState.Conflicted;

@@ -153,6 +153,9 @@ namespace Finn.ViewModels
                 // Single pass: migrate, wire references, and validate all files.
                 foreach (var project in Storage.StoredProjects)
                 {
+                    if (project.IsShared)
+                        project.SharedRole = project.IsOriginalOwner || !project.OneWayShare ? SharedRole.Owner : SharedRole.Viewer;
+
                     project.FlattenAppendedFiles();
 
                     foreach (var file in project.StoredFiles)

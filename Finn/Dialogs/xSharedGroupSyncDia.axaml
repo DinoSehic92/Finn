@@ -1,0 +1,25 @@
+<Window xmlns="https://github.com/avaloniaui"
+		xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+		xmlns:controls="clr-namespace:Finn.Controls"
+		x:Class="Finn.Dialogs.xSharedGroupSyncDia"
+		Title="Shared Group Sync"
+		Width="540" Height="500" MinWidth="460" MinHeight="360"
+		CanResize="True" WindowStartupLocation="CenterOwner"
+		ExtendClientAreaToDecorationsHint="True" ExtendClientAreaTitleBarHeightHint="30">
+	<Grid RowDefinitions="30,Auto,*,Auto" Margin="0">
+		<Panel Grid.Row="0" IsHitTestVisible="False"/>
+		<StackPanel Grid.Row="1" Spacing="6" Margin="20,8,20,10">
+			<controls:DialogHeader Name="DialogHeaderControl" Icon="People" Title="Shared Group" Subtitle="Review projects to synchronize."/>
+			<StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+				<Button Name="SelectAllButton" Content="Select None" Click="OnSelectAll"/>
+			</StackPanel>
+		</StackPanel>
+		<ScrollViewer Grid.Row="2" Margin="16,0,16,8" VerticalScrollBarVisibility="Auto">
+			<StackPanel Name="ItemsPanel" Spacing="5"/>
+		</ScrollViewer>
+		<StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8" Margin="12,4,12,16">
+			<Button Name="AcceptButton" Width="110" Classes="accent" Content="Continue" Click="OnAccept"/>
+			<Button Width="90" Classes="normal" Content="Cancel" Click="OnCancel"/>
+		</StackPanel>
+	</Grid>
+</Window>

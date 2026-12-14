@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Text.Json;
 
 namespace Finn.ViewModels;
 
@@ -13,6 +14,8 @@ namespace Finn.ViewModels;
 /// </summary>
 internal static class SharedProjectMerge
 {
+    internal const string ProjectDataKey = "$PROJECT";
+
     /// <summary>
     /// Builds a stable comparison key for shared merge operations.
     /// Prefer persisted path-based identity; fall back to structure-aware
@@ -96,19 +99,8 @@ internal static class SharedProjectMerge
     {
         if (keepLocal) return false;
 
-        // Skip if layer count and content are identical
-        if (local.AnnotationLayers.Count == server.AnnotationLayers.Count)
-        {
-            bool same = true;
-            for (int i = 0; i < local.AnnotationLayers.Count; i++)
-            {
-                var ll = local.AnnotationLayers[i];
-                var sl = server.AnnotationLayers[i];
-                if (ll.Name != sl.Name || ll.TotalCount != sl.TotalCount)
-                { same = false; break; }
-            }
-            if (same) return false;
-        }
+        if (AreAnnotationLayersEqual(local.AnnotationLayers, server.AnnotationLayers))
+            return false;
 
         local.AnnotationLayers = new ObservableCollection<AnnotationLayer>(server.AnnotationLayers.Select(Clone));
         foreach (var layer in local.AnnotationLayers)
@@ -132,19 +124,8 @@ internal static class SharedProjectMerge
             .Where(l => !l.Name.StartsWith(ViewerLayerPrefix, System.StringComparison.OrdinalIgnoreCase))
             .ToList();
 
-        // Check if server layers actually changed
-        if (currentServerLayers.Count == server.AnnotationLayers.Count)
-        {
-            bool same = true;
-            for (int i = 0; i < currentServerLayers.Count; i++)
-            {
-                var cl = currentServerLayers[i];
-                var sl = server.AnnotationLayers[i];
-                if (cl.Name != sl.Name || cl.TotalCount != sl.TotalCount)
-                { same = false; break; }
-            }
-            if (same) return false;
-        }
+        if (AreAnnotationLayersEqual(currentServerLayers, server.AnnotationLayers))
+            return false;
 
         // Rebuild: server layers first, then viewer layers
         var merged = new ObservableCollection<AnnotationLayer>(server.AnnotationLayers.Select(Clone));
@@ -158,7 +139,72 @@ internal static class SharedProjectMerge
         return true;
     }
 
-    /// <summary>Prefix used to identify viewer-local annotation layers.</summary>
+    /// <summary>Compares persisted annotation data, including content and formatting.</summary>
+    internal static bool AreAnnotationLayersEqual(IReadOnlyList<AnnotationLayer> left, IReadOnlyList<AnnotationLayer> right) =>
+        AreSerializedListsEqual(left, right);
+
+    internal static bool AreSerializedListsEqual<T>(IReadOnlyList<T>? left, IReadOnlyList<T>? right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+        if (left == null || right == null || left.Count != right.Count)
+            return false;
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            using var leftDocument = JsonDocument.Parse(Finn.Utils.JsonHelper.Serialize(left[i]));
+            using var rightDocument = JsonDocument.Parse(Finn.Utils.JsonHelper.Serialize(right[i]));
+            if (!JsonValuesEqual(leftDocument.RootElement, rightDocument.RootElement))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool JsonValuesEqual(JsonElement left, JsonElement right)
+    {
+        if (left.ValueKind != right.ValueKind)
+            return false;
+
+        switch (left.ValueKind)
+        {
+            case JsonValueKind.Object:
+                var leftProperties = left.EnumerateObject()
+                    .ToDictionary(property => property.Name, property => property.Value, StringComparer.Ordinal);
+                var rightProperties = right.EnumerateObject()
+                    .ToDictionary(property => property.Name, property => property.Value, StringComparer.Ordinal);
+                if (leftProperties.Count != rightProperties.Count)
+                    return false;
+                foreach (var property in leftProperties)
+                {
+                    if (!rightProperties.TryGetValue(property.Key, out var value) ||
+                        !JsonValuesEqual(property.Value, value))
+                        return false;
+                }
+                return true;
+            case JsonValueKind.Array:
+                var leftItems = left.EnumerateArray();
+                var rightItems = right.EnumerateArray();
+                while (leftItems.MoveNext())
+                {
+                    if (!rightItems.MoveNext() || !JsonValuesEqual(leftItems.Current, rightItems.Current))
+                        return false;
+                }
+                return !rightItems.MoveNext();
+            case JsonValueKind.String:
+                return left.GetString() == right.GetString();
+            case JsonValueKind.Number:
+                return left.GetRawText() == right.GetRawText();
+            case JsonValueKind.True:
+            case JsonValueKind.False:
+            case JsonValueKind.Null:
+            case JsonValueKind.Undefined:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>Prefix used to identify viewer-local layers.</summary>
     internal const string ViewerLayerPrefix = "Viewer:";
 
     /// <summary>
@@ -234,30 +280,9 @@ internal static class SharedProjectMerge
 
     private static AnnotationLayer Clone(AnnotationLayer source)
     {
-        var clone = new AnnotationLayer
-        {
-            Name = source.Name,
-            IsVisible = source.IsVisible,
-            IsLocked = source.IsLocked,
-            Color = source.Color
-        };
-
-        clone.PageStrokes = source.PageStrokes.ToDictionary(
-            kvp => kvp.Key,
-            kvp => kvp.Value.Select(Clone).ToList());
-
-        clone.PageShapes = source.PageShapes.ToDictionary(
-            kvp => kvp.Key,
-            kvp => kvp.Value.Select(Clone).ToList());
-
-        clone.PageTexts = source.PageTexts.ToDictionary(
-            kvp => kvp.Key,
-            kvp => kvp.Value.Select(Clone).ToList());
-
-        clone.PageMeasurements = source.PageMeasurements.ToDictionary(
-            kvp => kvp.Key,
-            kvp => kvp.Value.Select(Clone).ToList());
-
+        var clone = System.Text.Json.JsonSerializer.Deserialize<AnnotationLayer>(
+            Finn.Utils.JsonHelper.Serialize(source), Finn.Utils.JsonHelper.Options)
+            ?? throw new InvalidOperationException("Could not clone shared annotation layer.");
         clone.RecalculateCounts();
         return clone;
     }

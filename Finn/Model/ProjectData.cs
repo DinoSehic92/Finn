@@ -90,6 +90,12 @@ namespace Finn.Model
         }
 
         private string namn = string.Empty;
+        /// <summary>Stable identity used to match the project in shared-group manifests.</summary>
+        public Guid ProjectId { get; set; } = Guid.NewGuid();
+
+        /// <summary>Local shared-group root ID, or null when the project is not group-shared.</summary>
+        public Guid? SharedGroupId { get; set; }
+
         /// <summary>
         /// Gets or sets the project name.
         /// </summary>
@@ -438,6 +444,12 @@ namespace Finn.Model
             get => lastPulledUtc;
             set { lastPulledUtc = value; RaisePropertyChanged(nameof(LastPulledUtc)); }
         }
+
+        /// <summary>SHA-256 revision of the last server snapshot synchronized by this local project.</summary>
+        public string? LastSyncedRevision { get; set; }
+
+        /// <summary>True when local changes still need to be pushed to the shared copy.</summary>
+        public bool HasUnpublishedChanges { get; set; }
 
         /// <summary>True when this project is linked to a shared server copy.</summary>
         [System.Text.Json.Serialization.JsonIgnore]

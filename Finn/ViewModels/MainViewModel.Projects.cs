@@ -6,6 +6,8 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -1032,16 +1034,27 @@ namespace Finn.ViewModels
         /// </summary>
         public void MakeProjectShared(string serverFolder)
         {
-            if (CurrentProject == null || string.IsNullOrWhiteSpace(serverFolder))
+            if (CurrentProject != null)
+                MakeProjectShared(CurrentProject, serverFolder);
+        }
+
+        public void MakeProjectShared(ProjectData project, string serverFolder)
+        {
+            if (project == null || string.IsNullOrWhiteSpace(serverFolder))
                 return;
 
-            string fileName = SanitizeFileName(CurrentProject.Namn) + ".json";
+            string fileName = SanitizeFileName(project.Namn) + ".json";
             string serverPath = Path.Combine(serverFolder, fileName);
 
-            CurrentProject.SharedPath = serverPath;
-            CurrentProject.SharedSyncStatus = SharedSyncState.LocalAhead;
-            CurrentProject.IsOriginalOwner = true;
-            MarkDirty();
+            project.SharedPath = serverPath;
+            project.LastPushedUtc = null;
+            project.LastPulledUtc = null;
+            project.LastSyncedRevision = null;
+            project.HasUnpublishedChanges = true;
+            project.SharedSyncStatus = SharedSyncState.LocalAhead;
+            project.IsOriginalOwner = true;
+            project.SharedRole = SharedRole.Owner;
+            MarkDirty(false);
         }
 
         /// <summary>
@@ -1053,9 +1066,18 @@ namespace Finn.ViewModels
         /// </summary>
         public void SetSharingMode(bool oneWay)
         {
-            if (CurrentProject == null || !CurrentProject.IsOriginalOwner) return;
-            CurrentProject.OneWayShare = oneWay;
-            MarkDirty();
+            if (CurrentProject != null)
+                SetSharingMode(CurrentProject, oneWay);
+        }
+
+        public void SetSharingMode(ProjectData project, bool oneWay)
+        {
+            if (!project.IsOriginalOwner) return;
+            if (project.OneWayShare == oneWay) return;
+            project.OneWayShare = oneWay;
+            project.HasUnpublishedChanges = true;
+            project.SharedSyncStatus = SharedSyncState.LocalAhead;
+            MarkDirty(false);
         }
 
         /// <summary>
@@ -1094,6 +1116,7 @@ namespace Finn.ViewModels
 
                 var changes = new List<string>();
                 if (lf.Sökväg != sf.Sökväg) changes.Add("path");
+                if (lf.ParentNamn != sf.ParentNamn) changes.Add("parent");
                 if (lf.Filtyp != sf.Filtyp) changes.Add("type");
                 if (lf.CurrentVersion != sf.CurrentVersion) changes.Add("active version");
                 if (lf.Tagg != sf.Tagg) changes.Add("tag");
@@ -1122,13 +1145,18 @@ namespace Finn.ViewModels
 
                 int localVer = lf.Versions.Count;
                 int serverVer = sf.Versions.Count;
-                if (localVer != serverVer)
-                    entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Versions", Detail = $"{name}: {localVer} → {serverVer}", FileName = name, FileKey = key });
+                if (!SharedProjectMerge.AreSerializedListsEqual(lf.Versions, sf.Versions))
+                {
+                    string detail = localVer == serverVer
+                        ? $"{name}: {localVer} versions (content changed)"
+                        : $"{name}: {localVer} → {serverVer}";
+                    entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Versions", Detail = detail, FileName = name, FileKey = key });
+                }
 
                 int localAnn = lf.AnnotationLayers.Sum(l => l.TotalCount);
                 int serverAnn = sf.AnnotationLayers.Sum(l => l.TotalCount);
                 bool annCountDiffers = localAnn != serverAnn;
-                bool annContentDiffers = !annCountDiffers && AnnotationContentDiffers(lf, sf);
+                bool annContentDiffers = !SharedProjectMerge.AreAnnotationLayersEqual(lf.AnnotationLayers, sf.AnnotationLayers);
                 if (annCountDiffers || annContentDiffers)
                 {
                     string detail = annContentDiffers
@@ -1139,40 +1167,64 @@ namespace Finn.ViewModels
 
                 int localBm = lf.FavPages?.Count ?? 0;
                 int serverBm = sf.FavPages?.Count ?? 0;
-                if (localBm != serverBm)
-                    entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Bookmarks", Detail = $"{name}: {localBm} → {serverBm}", FileName = name, FileKey = key });
+                if (!SharedProjectMerge.AreSerializedListsEqual(lf.FavPages, sf.FavPages))
+                {
+                    string detail = localBm == serverBm
+                        ? $"{name}: {localBm} bookmarks (content changed)"
+                        : $"{name}: {localBm} → {serverBm}";
+                    entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Bookmarks", Detail = detail, FileName = name, FileKey = key });
+                }
 
                 int localOther = lf.OtherFiles?.Count ?? 0;
                 int serverOther = sf.OtherFiles?.Count ?? 0;
-                if (localOther != serverOther)
-                    entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Other Files", Detail = $"{name}: {localOther} → {serverOther}", FileName = name, FileKey = key });
+                if (!SharedProjectMerge.AreSerializedListsEqual(lf.OtherFiles, sf.OtherFiles))
+                {
+                    string detail = localOther == serverOther
+                        ? $"{name}: {localOther} attachments (content changed)"
+                        : $"{name}: {localOther} → {serverOther}";
+                    entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Other Files", Detail = detail, FileName = name, FileKey = key });
+                }
             }
 
             // --- Folders ---
             int localFolders = local.Folders?.Count ?? 0;
             int serverFolders = server.Folders?.Count ?? 0;
-            if (localFolders != serverFolders)
-                entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Folders", Detail = $"{localFolders} → {serverFolders}" });
+            if (!SharedProjectMerge.AreSerializedListsEqual(local.Folders, server.Folders))
+            {
+                string detail = localFolders == serverFolders
+                    ? $"{localFolders} folders (content changed)"
+                    : $"{localFolders} → {serverFolders}";
+                entries.Add(new SharedDiffEntry
+                {
+                    Change = "Modified",
+                    Category = "Folders",
+                    Detail = detail,
+                    FileKey = SharedProjectMerge.ProjectDataKey
+                });
+            }
 
             // --- Todo ---
             int localTodo = local.TodoItems?.Count ?? 0;
             int serverTodo = server.TodoItems?.Count ?? 0;
-            if (localTodo != serverTodo)
-                entries.Add(new SharedDiffEntry { Change = "Modified", Category = "To-Do", Detail = $"{localTodo} → {serverTodo} items" });
-            else if (localTodo > 0 && serverTodo > 0)
+            if (!SharedProjectMerge.AreSerializedListsEqual(local.TodoItems, server.TodoItems))
             {
-                // Same count but different content
-                var localTexts = string.Join("|", (local.TodoItems ?? []).Select(t => t.Text + t.IsDone));
-                var serverTexts = string.Join("|", (server.TodoItems ?? []).Select(t => t.Text + t.IsDone));
-                if (localTexts != serverTexts)
-                    entries.Add(new SharedDiffEntry { Change = "Modified", Category = "To-Do", Detail = $"{localTodo} items (content changed)" });
+                string detail = localTodo == serverTodo
+                    ? $"{localTodo} items (content changed)"
+                    : $"{localTodo} → {serverTodo} items";
+                entries.Add(new SharedDiffEntry
+                {
+                    Change = "Modified",
+                    Category = "To-Do",
+                    Detail = detail,
+                    FileKey = SharedProjectMerge.ProjectDataKey
+                });
             }
 
             // --- Category / Group ---
             if (local.Category != server.Category)
-                entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Settings", Detail = $"Category: {local.Category} → {server.Category}" });
+                entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Placement", Detail = $"Category: {local.Category} → {server.Category}", FileKey = SharedProjectMerge.ProjectDataKey });
             if (local.Parent != server.Parent)
-                entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Settings", Detail = $"Group: {local.Parent ?? "(none)"} → {server.Parent ?? "(none)"}" });
+                entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Placement", Detail = $"Group: {local.Parent ?? "(none)"} → {server.Parent ?? "(none)"}", FileKey = SharedProjectMerge.ProjectDataKey });
 
             // --- Column settings ---
             var colChanges = new List<string>();
@@ -1184,7 +1236,7 @@ namespace Finn.ViewModels
                     colChanges.Add($"Meta_{i + 1}");
             }
             if (colChanges.Count > 0)
-                entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Settings", Detail = $"Column visibility: {string.Join(", ", colChanges)}" });
+                entries.Add(new SharedDiffEntry { Change = "Modified", Category = "Column visibility", Detail = $"Column visibility: {string.Join(", ", colChanges)}", FileKey = SharedProjectMerge.ProjectDataKey });
 
             return entries;
         }
@@ -1210,16 +1262,21 @@ namespace Finn.ViewModels
         /// Deserializes the server copy for diff comparison without applying it.
         /// Returns null if the file can't be read or parsed.
         /// </summary>
-        public static ProjectData? ReadServerProject(string sharedPath)
+        public static ProjectData? ReadServerProject(string sharedPath) => ReadServerProjectSnapshot(sharedPath).Project;
+
+        public static (ProjectData? Project, string? Revision) ReadServerProjectSnapshot(string sharedPath)
         {
-            if (!File.Exists(sharedPath)) return null;
             try
             {
-                string json = File.ReadAllText(sharedPath);
+                byte[] bytes = File.ReadAllBytes(sharedPath);
+                string json = Encoding.UTF8.GetString(bytes);
+                if (json.Length > 0 && json[0] == '\uFEFF')
+                    json = json[1..];
+                string revision = ComputeSharedTextRevision(bytes);
                 var project = Utils.JsonHelper.Deserialize<ProjectData>(json);
-                if (project == null) return null;
+                if (project == null)
+                    return (null, revision);
 
-                // Run migration so counts and relationships are accurate
                 project.FlattenAppendedFiles();
                 project.WireParentReferences();
                 project.RefreshHasChildren();
@@ -1227,14 +1284,40 @@ namespace Finn.ViewModels
                     layer.RecalculateCounts();
                 foreach (var file in project.StoredFiles)
                     file.RefreshAnnotationStatus();
-                return project;
+                return (project, revision);
             }
             catch (Exception ex)
             {
                 Utils.ErrorLogger.Log(ex, $"ReadServerProject({sharedPath})");
-                return null;
+                return (null, null);
             }
         }
+
+        public static string GetSharedFileRevision(string sharedPath)
+        {
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(sharedPath);
+                return ComputeSharedTextRevision(bytes);
+            }
+            catch (FileNotFoundException)
+            {
+                return "missing";
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return "missing";
+            }
+        }
+
+        private static string ComputeSharedTextRevision(byte[] content)
+        {
+            using var sha256 = SHA256.Create();
+            return "sha256:" + Convert.ToHexString(sha256.ComputeHash(content));
+        }
+
+        private static string ComputeSharedTextRevision(string content) =>
+            ComputeSharedTextRevision(Encoding.UTF8.GetBytes(content));
 
         /// <summary>
         /// Merges server changes into the local project using server-wins semantics.
@@ -1248,13 +1331,29 @@ namespace Finn.ViewModels
         ///   <item>Settings (Category/Group) → server wins</item>
         /// </list>
         /// </summary>
-        public bool MergeProject(ProjectData server, HashSet<(string File, string Category)>? keepLocal = null)
+        public bool MergeProject(ProjectData server, HashSet<(string File, string Category)>? keepLocal = null, string? serverRevision = null)
         {
             if (CurrentProject?.SharedPath == null) return false;
 
             try
             {
-                BackupProjectBeforePull(CurrentProject);
+                if (serverRevision != null && GetSharedFileRevision(CurrentProject.SharedPath) != serverRevision)
+                {
+                    PreviewVM.StatusMessage = "Pull cancelled: the server project changed while the review was open. Reopen Pull to review the latest version.";
+                    return false;
+                }
+
+                if (!BackupProjectBeforePull(CurrentProject))
+                {
+                    PreviewVM.StatusMessage = "Pull cancelled because a recovery backup could not be created.";
+                    return false;
+                }
+
+                if (!CurrentProject.IsOriginalOwner)
+                {
+                    CurrentProject.OneWayShare = server.OneWayShare;
+                    CurrentProject.SharedRole = server.OneWayShare ? SharedRole.Viewer : SharedRole.Owner;
+                }
 
                 int addedFiles = 0;
                 int mergedFiles = 0;
@@ -1264,6 +1363,17 @@ namespace Finn.ViewModels
                 var localFileMap = new Dictionary<string, FileData>(StringComparer.OrdinalIgnoreCase);
                 foreach (var f in CurrentProject.StoredFiles)
                     localFileMap.TryAdd(SharedProjectMerge.GetFileKey(f), f);
+
+                var serverFileKeys = new HashSet<string>(
+                    server.StoredFiles.Select(SharedProjectMerge.GetFileKey), StringComparer.OrdinalIgnoreCase);
+                var serverTodoTexts = new HashSet<string>(
+                    (server.TodoItems ?? []).Select(todo => todo.Text ?? ""), StringComparer.OrdinalIgnoreCase);
+                var serverFolderPathSet = new HashSet<string>(
+                    (server.Folders ?? []).Select(folder => folder.Path ?? ""), StringComparer.OrdinalIgnoreCase);
+                bool localOnlyContent = !CurrentProject.IsViewer &&
+                    (CurrentProject.StoredFiles.Any(file => !serverFileKeys.Contains(SharedProjectMerge.GetFileKey(file))) ||
+                     CurrentProject.TodoItems.Any(todo => !serverTodoTexts.Contains(todo.Text ?? "")) ||
+                     (CurrentProject.Folders ?? []).Any(folder => !serverFolderPathSet.Contains(folder.Path ?? "")));
 
                 foreach (var serverFile in server.StoredFiles)
                 {
@@ -1329,7 +1439,9 @@ namespace Finn.ViewModels
                 }
 
                 // Merge todos — server wins, local-only kept
-                if (server.TodoItems is { Count: > 0 })
+                bool keepLocalTodos = SharedProjectMerge.ShouldKeepLocal(
+                    keepLocal, SharedProjectMerge.ProjectDataKey, "To-Do");
+                if (!keepLocalTodos && server.TodoItems is { Count: > 0 })
                 {
                     var serverTexts = new HashSet<string>(
                         server.TodoItems.Select(t => t.Text ?? ""),
@@ -1352,7 +1464,9 @@ namespace Finn.ViewModels
                 }
 
                 // Merge folders — server wins, local-only kept
-                if (server.Folders is { Count: > 0 })
+                bool keepLocalFolders = SharedProjectMerge.ShouldKeepLocal(
+                    keepLocal, SharedProjectMerge.ProjectDataKey, "Folders");
+                if (!keepLocalFolders && server.Folders is { Count: > 0 })
                 {
                     var serverFolderPaths = new HashSet<string>(
                         server.Folders.Select(f => f.Path ?? ""),
@@ -1372,18 +1486,28 @@ namespace Finn.ViewModels
                     }
                 }
 
-                // Settings — server wins
-                if (server.Category != null)
-                    CurrentProject.Category = server.Category;
-                if (server.Parent != CurrentProject.Parent)
-                    CurrentProject.Parent = server.Parent;
-
-                // Column visibility — server wins
-                for (int i = 0; i < 17; i++)
+                bool keepLocalPlacement = SharedProjectMerge.ShouldKeepLocal(
+                    keepLocal, SharedProjectMerge.ProjectDataKey, "Placement");
+                bool keepLocalColumns = SharedProjectMerge.ShouldKeepLocal(
+                    keepLocal, SharedProjectMerge.ProjectDataKey, "Column visibility");
+                // For group shares the manifest is authoritative for category/group membership.
+                if (!keepLocalPlacement && CurrentProject.SharedGroupId == null)
                 {
-                    bool serverVal = server.GetMetaValue(i);
-                    if (CurrentProject.GetMetaValue(i) != serverVal)
-                        CurrentProject.SetMetaValue(i, serverVal);
+                    if (server.Category != null)
+                        CurrentProject.Category = server.Category;
+                    if (server.Parent != CurrentProject.Parent)
+                        CurrentProject.Parent = server.Parent;
+                }
+
+                // Column visibility — server wins unless that row is kept local.
+                if (!keepLocalColumns)
+                {
+                    for (int i = 0; i < 18; i++)
+                    {
+                        bool serverVal = server.GetMetaValue(i);
+                        if (CurrentProject.GetMetaValue(i) != serverVal)
+                            CurrentProject.SetMetaValue(i, serverVal);
+                    }
                 }
 
                 // Refresh project state
@@ -1393,7 +1517,7 @@ namespace Finn.ViewModels
                 foreach (var file in CurrentProject.StoredFiles)
                     file.RefreshAnnotationStatus();
                 UpdateFilter();
-                MarkDirty();
+                MarkDirty(false);
 
                 var parts = new List<string>();
                 if (addedFiles > 0) parts.Add($"{addedFiles} new files");
@@ -1406,13 +1530,32 @@ namespace Finn.ViewModels
                 // Record the server file's timestamp as our baseline so
                 // CheckPushConflict won't flag our own merge as a conflict.
                 try { CurrentProject.LastPushedUtc = File.GetLastWriteTimeUtc(CurrentProject.SharedPath!); } catch { }
+                if (serverRevision != null)
+                    CurrentProject.LastSyncedRevision = serverRevision;
                 CurrentProject.LastPulledUtc = DateTime.UtcNow;
 
-                // If any rows were kept local, local ≠ server → LocalAhead.
-                // Viewers can't push, so they stay InSync regardless.
-                CurrentProject.SharedSyncStatus = keepLocal is { Count: > 0 } && !CurrentProject.IsViewer
-                    ? SharedSyncState.LocalAhead
-                    : SharedSyncState.InSync;
+                bool localAhead = !CurrentProject.IsViewer &&
+                    (localOnlyContent || keepLocal is { Count: > 0 });
+                CurrentProject.HasUnpublishedChanges = localAhead;
+                bool revisionCheckSucceeded = true;
+                bool serverChangedDuringMerge = false;
+                if (serverRevision != null && CurrentProject.SharedPath != null)
+                {
+                    try
+                    {
+                        serverChangedDuringMerge = GetSharedFileRevision(CurrentProject.SharedPath) != serverRevision;
+                    }
+                    catch (Exception ex)
+                    {
+                        revisionCheckSucceeded = false;
+                        Utils.ErrorLogger.Log(ex, $"Verify server revision after merge: {CurrentProject.SharedPath}");
+                    }
+                }
+                CurrentProject.SharedSyncStatus = !revisionCheckSucceeded
+                    ? SharedSyncState.Unknown
+                    : serverChangedDuringMerge
+                        ? localAhead ? SharedSyncState.Conflicted : SharedSyncState.ServerAhead
+                        : localAhead ? SharedSyncState.LocalAhead : SharedSyncState.InSync;
                 WriteSharedActivityLog(CurrentProject, $"merged ({detail})");
                 BuildTreeData();
                 SignalColumnsChanged();
@@ -1429,84 +1572,43 @@ namespace Finn.ViewModels
         }
 
         /// <summary>
-        /// Serializes the current project to its <see cref="ProjectData.SharedPath"/>
-        /// after applying the push filter from the dialog.
+        /// Serializes the current project to its shared path after applying the push filter.
         /// </summary>
-        public bool PushProjectFiltered()
-        {
-            if (CurrentProject?.SharedPath == null) return false;
-            if (CurrentProject.IsViewer)
-            {
-                PreviewVM.StatusMessage = "Viewers cannot push to a one-way shared project.";
-                return false;
-            }
-
-            try
-            {
-                // Build a filtered copy for serialization
-                string json = SerializeForPush(CurrentProject);
-
-                string dir = Path.GetDirectoryName(CurrentProject.SharedPath)!;
-                Directory.CreateDirectory(dir);
-
-                string tmpPath = CurrentProject.SharedPath + ".tmp";
-
-                try
-                {
-                    File.WriteAllText(tmpPath, json);
-                    File.Move(tmpPath, CurrentProject.SharedPath, overwrite: true);
-                }
-                catch
-                {
-                    // Clean up the temp file if the move failed
-                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-                    throw;
-                }
-
-                // Record the actual server write time and suppress exactly this
-                // self-originated change in the shared watcher.
-                DateTime pushedWriteUtc = File.GetLastWriteTimeUtc(CurrentProject.SharedPath);
-                RegisterSuppressedSharedWrite(CurrentProject.SharedPath, pushedWriteUtc);
-                CurrentProject.LastPushedUtc = pushedWriteUtc;
-                WriteSharedActivityLog(CurrentProject, "pushed");
-                MarkDirty();
-                // Set InSync after MarkDirty so it doesn't flip to LocalAhead
-                CurrentProject.SharedSyncStatus = SharedSyncState.InSync;
-                BuildTreeData();
-                PreviewVM.StatusMessage = $"Pushed \"{CurrentProject.Namn}\" to server";
-                return true;
-            }
-            catch (Exception ex)
-            {
-                PreviewVM.StatusMessage = $"Push failed: {ex.Message}";
-                Utils.ErrorLogger.Log(ex, "PushProjectFiltered");
-                return false;
-            }
-        }
+        public bool PushProjectFiltered() => CurrentProject != null && PushProjectFiltered(CurrentProject);
 
         /// <summary>
         /// Checks whether the server file has been modified since the last push.
         /// Returns a warning message, or null if no conflict.
         /// </summary>
-        public string? CheckPushConflict()
+        public string? CheckPushConflict() => CurrentProject == null ? null : CheckPushConflict(CurrentProject);
+
+        public string? CheckPushConflict(ProjectData project)
         {
-            if (CurrentProject?.SharedPath == null)
+            if (project.SharedPath == null)
                 return null;
 
             try
             {
-                if (!File.Exists(CurrentProject.SharedPath))
+                string serverRevision = GetSharedFileRevision(project.SharedPath);
+                if (project.LastSyncedRevision != null)
+                {
+                    if (serverRevision != project.LastSyncedRevision)
+                        return "Server project content changed since the last sync. Pushing would overwrite newer data.";
+                    return null;
+                }
+
+                if (serverRevision == "missing")
                     return null;
 
-                var serverModified = File.GetLastWriteTimeUtc(CurrentProject.SharedPath);
+                var serverModified = File.GetLastWriteTimeUtc(project.SharedPath);
 
                 // First push after import: warn if server file already exists
-                if (CurrentProject.LastPushedUtc == null)
+                if (project.LastPushedUtc == null)
                 {
                     return "⚠ Server file already exists. Pushing will overwrite it.";
                 }
 
-                if (serverModified > CurrentProject.LastPushedUtc.Value.AddSeconds(5))
+                if (serverModified > project.LastPushedUtc.Value.AddSeconds(5))
                 {
                     var ago = DateTime.UtcNow - serverModified;
                     string timeDesc = ago.TotalMinutes < 60
@@ -1520,7 +1622,7 @@ namespace Finn.ViewModels
             }
             catch (Exception ex)
             {
-                Utils.ErrorLogger.Log(ex, $"CheckPushConflict({CurrentProject.SharedPath})");
+                Utils.ErrorLogger.Log(ex, $"CheckPushConflict({project.SharedPath})");
                 return "⚠ Could not verify whether the server file changed. Pushing may overwrite newer server data.";
             }
 
@@ -1545,7 +1647,7 @@ namespace Finn.ViewModels
         }
 
         /// <summary>Local-only properties that must not appear in the server file.</summary>
-        private static readonly HashSet<string> LocalOnlyProperties = ["SharedPath", "LastPushedUtc", "LastPulledUtc", "SharedRole", "IsOriginalOwner"];
+        private static readonly HashSet<string> LocalOnlyProperties = ["SharedPath", "SharedGroupId", "LastPushedUtc", "LastPulledUtc", "LastSyncedRevision", "HasUnpublishedChanges", "SharedRole", "IsOriginalOwner"];
 
         private static void WriteFiltered(Utf8JsonWriter writer, JsonElement element, int depth = 0)
         {
@@ -1592,7 +1694,10 @@ namespace Finn.ViewModels
                     return false;
                 }
 
-                string json = File.ReadAllText(serverFilePath);
+                byte[] serverBytes = File.ReadAllBytes(serverFilePath);
+                string json = Encoding.UTF8.GetString(serverBytes);
+                if (json.Length > 0 && json[0] == '\uFEFF')
+                    json = json[1..];
                 var imported = Utils.JsonHelper.Deserialize<ProjectData>(json);
                 if (imported == null || string.IsNullOrWhiteSpace(imported.Namn))
                 {
@@ -1620,6 +1725,7 @@ namespace Finn.ViewModels
                 // Link to the server path
                 imported.SharedPath = serverFilePath;
                 imported.LastPushedUtc = null;
+                imported.LastSyncedRevision = ComputeSharedTextRevision(serverBytes);
 
                 // Clear the parent group — the importer's local storage may not have
                 // the same group, which would silently drop the project from the tree.
@@ -1636,6 +1742,7 @@ namespace Finn.ViewModels
                 // Record the current server write time as the shared-sync baseline
                 // even though no local push has happened yet.
                 try { imported.LastPushedUtc = File.GetLastWriteTimeUtc(serverFilePath); } catch { }
+                imported.HasUnpublishedChanges = false;
                 imported.SharedSyncStatus = SharedSyncState.InSync;
 
                 // Run migration
@@ -1652,7 +1759,7 @@ namespace Finn.ViewModels
                 SortProjects();
                 SetProject(imported.Namn);
                 BuildTreeData();
-                MarkDirty();
+                MarkDirty(false);
 
                 string role = imported.IsViewer ? "viewer" : "co-owner";
                 WriteSharedActivityLog(imported, $"imported as {role}");
@@ -1673,16 +1780,25 @@ namespace Finn.ViewModels
         /// </summary>
         public void UnshareProject()
         {
-            if (CurrentProject == null) return;
-            CurrentProject.SharedPath = null;
-            CurrentProject.LastPushedUtc = null;
-            CurrentProject.LastPulledUtc = null;
-            CurrentProject.SharedSyncStatus = SharedSyncState.Unknown;
-            CurrentProject.SharedRole = SharedRole.Owner;
-            CurrentProject.OneWayShare = false;
+            if (CurrentProject != null)
+                UnshareProject(CurrentProject);
+        }
+
+        public void UnshareProject(ProjectData project)
+        {
+            if (project == null) return;
+            project.SharedPath = null;
+            project.LastPushedUtc = null;
+            project.LastPulledUtc = null;
+            project.LastSyncedRevision = null;
+            project.HasUnpublishedChanges = false;
+            project.SharedSyncStatus = SharedSyncState.Unknown;
+            project.SharedRole = SharedRole.Owner;
+            project.IsOriginalOwner = false;
+            project.OneWayShare = false;
             MarkDirty();
             BuildTreeData();
-            PreviewVM.StatusMessage = $"\"{CurrentProject.Namn}\" is now local-only";
+            PreviewVM.StatusMessage = $"\"{project.Namn}\" is now local-only";
         }
 
         /// <summary>
@@ -1718,7 +1834,12 @@ namespace Finn.ViewModels
 
                 // Preserve current identity
                 restored.SharedPath = CurrentProject.SharedPath;
+                restored.ProjectId = CurrentProject.ProjectId;
+                restored.SharedGroupId = CurrentProject.SharedGroupId;
                 restored.LastPushedUtc = CurrentProject.LastPushedUtc;
+                restored.LastPulledUtc = CurrentProject.LastPulledUtc;
+                restored.LastSyncedRevision = CurrentProject.LastSyncedRevision;
+                restored.HasUnpublishedChanges = CurrentProject.HasUnpublishedChanges;
                 restored.Namn = CurrentProject.Namn;
                 restored.SharedSyncStatus = CurrentProject.SharedSyncStatus;
                 restored.SharedRole = CurrentProject.SharedRole;
@@ -1754,15 +1875,15 @@ namespace Finn.ViewModels
         /// <summary>
         /// Saves a backup of the project before a pull overwrites it.
         /// </summary>
-        private void BackupProjectBeforePull(ProjectData project)
+        private bool BackupProjectBeforePull(ProjectData project)
         {
             try
             {
                 string backupDir = Path.Combine(SavePath, "shared-backup");
                 Directory.CreateDirectory(backupDir);
-                string timestamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                string timestamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fffffff");
                 string prefix = SanitizeFileName(project.Namn);
-                string backupPath = Path.Combine(backupDir, $"{prefix}-backup-{timestamp}.json");
+                string backupPath = Path.Combine(backupDir, $"{prefix}-backup-{timestamp}-{Guid.NewGuid():N}.json");
                 string json = Utils.JsonHelper.Serialize(project);
                 File.WriteAllText(backupPath, json);
 
@@ -1778,10 +1899,12 @@ namespace Finn.ViewModels
                         Utils.ErrorLogger.Log(ex, $"BackupProjectBeforePull cleanup: {old}");
                     }
                 }
+                return true;
             }
             catch (Exception ex)
             {
                 Utils.ErrorLogger.Log(ex, "BackupProjectBeforePull");
+                return false;
             }
         }
 
@@ -1811,39 +1934,6 @@ namespace Finn.ViewModels
             catch { }
         }
 
-        /// <summary>
-        /// Compares annotation content beyond simple total-count equality.
-        /// Checks layer names, page keys, and per-page item counts.
-        /// </summary>
-        private static bool AnnotationContentDiffers(FileData local, FileData server)
-        {
-            if (local.AnnotationLayers.Count != server.AnnotationLayers.Count) return true;
-
-            var localMap = new Dictionary<string, AnnotationLayer>(StringComparer.OrdinalIgnoreCase);
-            foreach (var l in local.AnnotationLayers)
-                localMap.TryAdd(l.Name, l);
-
-            foreach (var sl in server.AnnotationLayers)
-            {
-                if (!localMap.TryGetValue(sl.Name, out var ll)) return true;
-                if (PageDictDiffers(ll.PageStrokes, sl.PageStrokes)) return true;
-                if (PageDictDiffers(ll.PageShapes, sl.PageShapes)) return true;
-                if (PageDictDiffers(ll.PageTexts, sl.PageTexts)) return true;
-                if (PageDictDiffers(ll.PageMeasurements, sl.PageMeasurements)) return true;
-            }
-            return false;
-        }
-
-        private static bool PageDictDiffers<T>(Dictionary<int, List<T>> a, Dictionary<int, List<T>> b)
-        {
-            if (a.Count != b.Count) return true;
-            foreach (var (page, items) in a)
-            {
-                if (!b.TryGetValue(page, out var other)) return true;
-                if (items.Count != other.Count) return true;
-            }
-            return false;
-        }
 
         #endregion
     }
