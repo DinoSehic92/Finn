@@ -77,7 +77,7 @@ namespace Finn.ViewModels
                 // watch setting so viewers always detect server updates.
                 _sharedWatcher.ServerFileChanged -= OnSharedFileChanged;
                 _sharedWatcher.ServerFileChanged += OnSharedFileChanged;
-                _sharedWatcher.Refresh(Storage.StoredProjects);
+                _sharedWatcher.Refresh(Storage.StoredProjects, Storage.ProjectGroups);
             }
 
             /// <summary>Stops all folder and shared-file watchers (e.g. on shutdown).</summary>
@@ -859,56 +859,83 @@ namespace Finn.ViewModels
             }
 
             /// <summary>
-            /// Called by the shared file watcher when a server JSON file is modified.
-            /// Updates sync status for affected shared projects and notifies the UI.
+            /// Called by the shared file watcher when a server project or group manifest changes.
+            /// Updates project sync status and notifies the UI about changed shared groups.
             /// </summary>
             private void OnSharedFileChanged(IReadOnlySet<string> changedFiles)
             {
-                System.Diagnostics.Debug.WriteLine($"[SharedSync] OnSharedFileChanged: {changedFiles.Count} files");
-                foreach (var f in changedFiles)
-                    System.Diagnostics.Debug.WriteLine($"[SharedSync]   changed: {f}");
+                var normalizedChanges = changedFiles
+                    .Select(NormalizeSharedPath)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-                // Snapshot projects on this thread-pool thread
-                List<ProjectData> affected;
+                List<ProjectData> affectedProjects = [];
+                List<GroupData> matchingGroups = [];
                 lock (_folderSnapshotLock)
                 {
-                    affected = [];
                     foreach (var project in Storage.StoredProjects)
                     {
-                        bool hasPath = !string.IsNullOrEmpty(project.SharedPath);
-                        bool match = hasPath && changedFiles.Contains(project.SharedPath!);
+                        bool match = !string.IsNullOrEmpty(project.SharedPath) &&
+                            normalizedChanges.Contains(NormalizeSharedPath(project.SharedPath));
                         bool suppressSelfPush = match && ShouldSuppressSharedFileChange(project);
-                        System.Diagnostics.Debug.WriteLine($"[SharedSync]   project '{project.Namn}' path='{project.SharedPath}' match={match} suppressSelfPush={suppressSelfPush}");
                         if (match && !suppressSelfPush)
-                            affected.Add(project);
+                            affectedProjects.Add(project);
                     }
+
+                    matchingGroups = Storage.ProjectGroups
+                        .Where(group => !string.IsNullOrEmpty(group.SharedPath) &&
+                            normalizedChanges.Contains(NormalizeSharedPath(group.SharedPath)))
+                        .ToList();
                 }
 
-                System.Diagnostics.Debug.WriteLine($"[SharedSync] Affected projects: {affected.Count}");
-                if (affected.Count == 0) return;
-
-                // Compute new states on this background thread (pure filesystem reads).
-                // Apply them on the UI thread together with the status-message/tree update
-                // to avoid blocking a thread-pool callback on the UI dispatcher.
-                var computed = affected
-                    .Select(p => (Project: p, State: ComputeSharedSyncState(p)))
+                var affectedGroups = matchingGroups.Where(IsSharedGroupChanged).ToList();
+                var computed = affectedProjects
+                    .Select(project => (Project: project, State: ComputeSharedSyncState(project)))
                     .ToList();
-
-                foreach (var (project, state) in computed)
-                    System.Diagnostics.Debug.WriteLine($"[SharedSync] Computed: '{project.Namn}' → {state} (LastPushed={project.LastPushedUtc:O})");
 
                 Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                 {
+                    var messages = new List<string>();
                     foreach (var (project, state) in computed)
                     {
                         project.SharedSyncStatus = state;
                         if (state == SharedSyncState.ServerAhead)
-                            PreviewVM.StatusMessage = $"\"{project.Namn}\" has updates on the server";
+                            messages.Add($"\"{project.Namn}\" has updates on the server");
                         else if (state == SharedSyncState.Conflicted)
-                            PreviewVM.StatusMessage = $"\"{project.Namn}\" has server updates and local changes — pull recommended";
+                            messages.Add($"\"{project.Namn}\" has server updates and local changes — pull recommended");
                     }
-                    BuildTreeData();
+
+                    if (affectedGroups.Count == 1)
+                        messages.Add($"Shared group \"{affectedGroups[0].Name}\" has server updates — pull recommended");
+                    else if (affectedGroups.Count > 1)
+                        messages.Add($"{affectedGroups.Count} shared groups have server updates — pull recommended");
+
+                    if (messages.Count > 0)
+                        PreviewVM.StatusMessage = string.Join("; ", messages);
+                    if (computed.Count > 0)
+                        BuildTreeData();
                 });
+            }
+
+            private static string NormalizeSharedPath(string path)
+            {
+                try { return Path.GetFullPath(path); }
+                catch { return path; }
+            }
+
+            private static bool IsSharedGroupChanged(GroupData group)
+            {
+                if (string.IsNullOrEmpty(group.SharedPath) || group.LastSyncedRevision == null)
+                    return false;
+
+                try
+                {
+                    return GetSharedFileRevision(group.SharedPath) != group.LastSyncedRevision;
+                }
+                catch (Exception ex)
+                {
+                    Utils.ErrorLogger.Log(ex, $"IsSharedGroupChanged({group.SharedPath})");
+                    return false;
+                }
             }
 
             private void RegisterSuppressedSharedWrite(string sharedPath, DateTime writeTimeUtc)
@@ -1024,21 +1051,26 @@ namespace Finn.ViewModels
             }
 
             /// <summary>
-            /// Checks shared project sync status on startup (similar to folder sync check).
+            /// Checks shared project and group sync status on startup.
             /// Runs filesystem checks on a background thread.
             /// </summary>
             public async Task CheckSharedSyncOnStartupAsync()
             {
                 var sharedProjects = Storage.StoredProjects
-                    .Where(p => p.IsShared)
+                    .Where(project => project.IsShared)
+                    .ToList();
+                var sharedGroups = Storage.ProjectGroups
+                    .Where(group => group.IsShared)
                     .ToList();
 
-                if (sharedProjects.Count == 0) return;
+                if (sharedProjects.Count == 0 && sharedGroups.Count == 0) return;
 
                 var computedStates = await Task.Run(() =>
                     sharedProjects
                         .Select(project => (Project: project, State: ComputeSharedSyncState(project)))
                         .ToList());
+                var changedGroups = await Task.Run(() =>
+                    sharedGroups.Where(IsSharedGroupChanged).ToList());
 
                 await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
                 {
@@ -1046,28 +1078,40 @@ namespace Finn.ViewModels
                         item.Project.SharedSyncStatus = item.State;
                 }).GetTask().ConfigureAwait(false);
 
-                // Notify on server-ahead or conflicted projects
                 var needAttention = sharedProjects
-                    .Where(p => p.SharedSyncStatus is SharedSyncState.ServerAhead or SharedSyncState.Conflicted)
+                    .Where(project => project.SharedSyncStatus is SharedSyncState.ServerAhead or SharedSyncState.Conflicted)
                     .ToList();
-
+                string? projectMessage = null;
                 if (needAttention.Count > 0)
                 {
-                    int conflicts = needAttention.Count(p => p.SharedSyncStatus == SharedSyncState.Conflicted);
+                    int conflicts = needAttention.Count(project => project.SharedSyncStatus == SharedSyncState.Conflicted);
                     int serverAhead = needAttention.Count - conflicts;
 
                     if (conflicts > 0 && serverAhead > 0)
-                        PreviewVM.StatusMessage = $"{serverAhead} project(s) have server updates, {conflicts} have conflicts";
+                        projectMessage = $"{serverAhead} project(s) have server updates, {conflicts} have conflicts";
                     else if (conflicts > 0)
-                        PreviewVM.StatusMessage = $"{conflicts} shared project(s) have both local and server changes";
+                        projectMessage = $"{conflicts} shared project(s) have both local and server changes";
                     else
                     {
-                        string names = string.Join(", ", needAttention.Select(p => $"\"{p.Namn}\""));
-                        PreviewVM.StatusMessage = needAttention.Count == 1
+                        string names = string.Join(", ", needAttention.Select(project => $"\"{project.Namn}\""));
+                        projectMessage = needAttention.Count == 1
                             ? $"{names} has updates on the server"
                             : $"{needAttention.Count} shared projects have server updates";
                     }
                 }
+
+                string? groupMessage = changedGroups.Count switch
+                {
+                    0 => null,
+                    1 => $"Shared group \"{changedGroups[0].Name}\" has server updates — pull recommended",
+                    _ => $"{changedGroups.Count} shared groups have server updates — pull recommended"
+                };
+                if (projectMessage != null && groupMessage != null)
+                    PreviewVM.StatusMessage = $"{projectMessage}; {groupMessage}";
+                else if (groupMessage != null)
+                    PreviewVM.StatusMessage = groupMessage;
+                else if (projectMessage != null)
+                    PreviewVM.StatusMessage = projectMessage;
 
                 BuildTreeData();
             }

@@ -48,15 +48,48 @@ public partial class xSharedGroupSyncDia : Window
                 HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
                 Padding = new Avalonia.Thickness(8, 6)
             };
+            var itemPanel = new StackPanel { Spacing = 1 };
+            itemPanel.Children.Add(checkBox);
+
+            var keepLocalCheckBoxes = new List<CheckBox>();
+            if (item.LocalProject?.IsViewer != true)
+            {
+                foreach (var entry in item.DiffEntries.Where(diff => diff.CanKeepLocal))
+                {
+                    var keepLocalCheckBox = new CheckBox
+                    {
+                        IsChecked = entry.KeepLocal,
+                        IsEnabled = item.CanSelect && item.IsSelected,
+                        Content = new TextBlock
+                        {
+                            Text = $"Keep local: {entry.Category} — {entry.Detail}",
+                            TextWrapping = Avalonia.Media.TextWrapping.Wrap
+                        },
+                        Margin = new Avalonia.Thickness(28, 0, 8, 2),
+                        Padding = new Avalonia.Thickness(4, 2)
+                    };
+                    keepLocalCheckBox.PropertyChanged += (_, e) =>
+                    {
+                        if (e.Property == ToggleButton.IsCheckedProperty)
+                            entry.KeepLocal = keepLocalCheckBox.IsChecked == true;
+                    };
+                    itemPanel.Children.Add(keepLocalCheckBox);
+                    keepLocalCheckBoxes.Add(keepLocalCheckBox);
+                }
+            }
+
             checkBox.PropertyChanged += (_, e) =>
             {
                 if (e.Property == ToggleButton.IsCheckedProperty)
                 {
                     item.IsSelected = checkBox.IsChecked == true;
+                    foreach (var keepLocalCheckBox in keepLocalCheckBoxes)
+                        keepLocalCheckBox.IsEnabled = item.CanSelect && item.IsSelected;
                     UpdateSelectAllLabel();
                 }
             };
-            ItemsPanel.Children.Add(checkBox);
+
+            ItemsPanel.Children.Add(itemPanel);
             _checkBoxes.Add(checkBox);
         }
 

@@ -23,10 +23,10 @@ public sealed class SharedFileWatcherService : IDisposable
     private readonly HashSet<string> _changedFiles = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Tracked file paths and their last-known write timestamps.
+    /// Tracked file paths and their last-known metadata snapshots.
     /// Updated after each poll cycle so we only fire on actual changes.
     /// </summary>
-    private readonly Dictionary<string, DateTime> _lastKnownWriteTimes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FileSnapshot?> _lastKnownSnapshots = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Raised (on a thread-pool thread) after server file changes settle.
@@ -41,49 +41,51 @@ public sealed class SharedFileWatcherService : IDisposable
     /// Covers cases where <see cref="FileSystemWatcher"/> misses events
     /// on network/UNC paths.
     /// </summary>
-    public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// Rebuilds watchers from the current set of shared projects.
+    /// Rebuilds watchers from shared project files and group manifests.
     /// One watcher per directory, filtering for .json files.
     /// </summary>
-    public void Refresh(IEnumerable<ProjectData> projects)
+    public void Refresh(IEnumerable<ProjectData> projects, IEnumerable<GroupData> groups)
     {
-        var activePaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var trackedFiles = new List<string>();
-        foreach (var project in projects)
-        {
-            if (string.IsNullOrEmpty(project.SharedPath)) continue;
-            trackedFiles.Add(project.SharedPath);
-            string? dir = Path.GetDirectoryName(project.SharedPath);
-            if (!string.IsNullOrEmpty(dir))
-                activePaths.TryAdd(dir, dir);
-        }
+        var trackedFiles = projects
+            .Select(project => project.SharedPath)
+            .Concat(groups.Select(group => group.SharedPath))
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => NormalizePath(path!))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var activePaths = trackedFiles
+            .Select(Path.GetDirectoryName)
+            .Where(directory => !string.IsNullOrEmpty(directory))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        List<string> filesToSeed;
         lock (_lock)
         {
-            var toRemove = new List<string>();
-            foreach (var kvp in _watchers)
+            var toRemove = _watchers.Keys
+                .Where(directory => !activePaths.Contains(directory, StringComparer.OrdinalIgnoreCase))
+                .ToList();
+            foreach (var directory in toRemove)
             {
-                if (!activePaths.ContainsKey(kvp.Key))
-                {
-                    kvp.Value.EnableRaisingEvents = false;
-                    kvp.Value.Dispose();
-                    toRemove.Add(kvp.Key);
-                }
+                var watcher = _watchers[directory];
+                watcher.EnableRaisingEvents = false;
+                watcher.Dispose();
+                _watchers.Remove(directory);
             }
-            foreach (var key in toRemove)
-                _watchers.Remove(key);
 
-            foreach (var dir in activePaths.Keys)
+            foreach (var directory in activePaths)
             {
-                if (_watchers.ContainsKey(dir)) continue;
+                if (_watchers.ContainsKey(directory!)) continue;
 
                 try
                 {
                     // Skip Directory.Exists here — it blocks on slow/unreachable
                     // servers. The FileSystemWatcher constructor will throw if the
                     // directory is inaccessible; we catch that below.
-                    var watcher = new FileSystemWatcher(dir, "*.json")
+                    var watcher = new FileSystemWatcher(directory!, "*.json")
                     {
                         NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName,
                         IncludeSubdirectories = false,
@@ -95,33 +97,39 @@ public sealed class SharedFileWatcherService : IDisposable
                     watcher.Renamed += OnFileEvent;
                     watcher.Deleted += OnFileEvent;
                     watcher.Error += OnWatcherError;
-
-                    _watchers[dir] = watcher;
+                    _watchers[directory!] = watcher;
                 }
-                catch (Exception ex) { Utils.ErrorLogger.Log(ex, $"SharedFileWatcherService: FSW creation failed for {dir}"); }
+                catch (Exception ex) { ErrorLogger.Log(ex, $"SharedFileWatcherService: FSW creation failed for {directory}"); }
             }
 
-            // Prune stale keys synchronously — no I/O involved
-            var staleKeys = _lastKnownWriteTimes.Keys.Except(trackedFiles, StringComparer.OrdinalIgnoreCase).ToList();
+            var staleKeys = _lastKnownSnapshots.Keys
+                .Except(trackedFiles, StringComparer.OrdinalIgnoreCase)
+                .ToList();
             foreach (var key in staleKeys)
-                _lastKnownWriteTimes.Remove(key);
+                _lastKnownSnapshots.Remove(key);
 
-            // New files get a placeholder; the actual timestamp is seeded
-            // asynchronously below so we never block the calling thread
-            // (which may be the UI thread) on a slow/unreachable server.
             foreach (var file in trackedFiles)
             {
-                if (!_lastKnownWriteTimes.ContainsKey(file))
-                    _lastKnownWriteTimes[file] = DateTime.MinValue;
+                if (!_lastKnownSnapshots.ContainsKey(file))
+                    _lastKnownSnapshots[file] = null;
+            }
+
+            filesToSeed = trackedFiles
+                .Where(file => _lastKnownSnapshots[file] == null)
+                .ToList();
+
+            if (trackedFiles.Count == 0)
+            {
+                _pollTimer?.Dispose();
+                _pollTimer = null;
+            }
+            else if (_pollTimer == null)
+            {
+                _pollTimer = new Timer(_ => PollForChanges(), null, PollInterval, PollInterval);
             }
         }
 
-        // Seed baseline write-times on a background thread so the caller
-        // (often the UI thread during startup) is never blocked by network I/O.
-        var filesToSeed = trackedFiles
-            .Where(f => { lock (_lock) { return _lastKnownWriteTimes.TryGetValue(f, out var t) && t == DateTime.MinValue; } })
-            .ToList();
-
+        // Seed baselines off the UI thread because reading network-share metadata can block.
         if (filesToSeed.Count > 0)
         {
             ThreadPool.QueueUserWorkItem(_ =>
@@ -130,19 +138,16 @@ public sealed class SharedFileWatcherService : IDisposable
                 {
                     try
                     {
-                        var ts = File.GetLastWriteTimeUtc(file);
-                        lock (_lock) { _lastKnownWriteTimes[file] = ts; }
+                        var snapshot = ReadSnapshot(file);
+                        lock (_lock)
+                        {
+                            if (_lastKnownSnapshots.TryGetValue(file, out var current) && current == null)
+                                _lastKnownSnapshots[file] = snapshot;
+                        }
                     }
-                    catch { /* server unreachable — leave as MinValue; poll will retry */ }
+                    catch { /* server unavailable — the next poll will retry */ }
                 }
             });
-        }
-
-        // Start or restart the polling timer
-        _pollTimer?.Dispose();
-        if (trackedFiles.Count > 0)
-        {
-            _pollTimer = new Timer(_ => PollForChanges(), null, PollInterval, PollInterval);
         }
     }
 
@@ -156,21 +161,16 @@ public sealed class SharedFileWatcherService : IDisposable
                 watcher.Dispose();
             }
             _watchers.Clear();
-            _lastKnownWriteTimes.Clear();
+            _lastKnownSnapshots.Clear();
+            _pollTimer?.Dispose();
+            _pollTimer = null;
         }
-        _pollTimer?.Dispose();
-        _pollTimer = null;
     }
 
     private void OnFileEvent(object sender, FileSystemEventArgs e)
     {
         lock (_lock)
-        {
-            _changedFiles.Add(e.FullPath);
-            // Update baseline so the next poll doesn't double-fire
-            try { _lastKnownWriteTimes[e.FullPath] = File.GetLastWriteTimeUtc(e.FullPath); }
-            catch { /* file may be mid-write */ }
-        }
+            _changedFiles.Add(NormalizePath(e.FullPath));
         ResetDebounce();
     }
 
@@ -200,34 +200,40 @@ public sealed class SharedFileWatcherService : IDisposable
     }
 
     /// <summary>
-    /// Periodic fallback: compares current write times against the last-known
+    /// Periodic fallback: compares current file metadata against the last-known
     /// baselines. Catches changes that <see cref="FileSystemWatcher"/> missed
     /// (common on network/UNC paths).
     /// </summary>
     private void PollForChanges()
     {
-        List<string>? changed = null;
-
+        KeyValuePair<string, FileSnapshot?>[] trackedFiles;
         lock (_lock)
+            trackedFiles = _lastKnownSnapshots.ToArray();
+
+        List<string>? changed = null;
+        foreach (var (path, baseline) in trackedFiles)
         {
-            // Snapshot the keys so we don't modify the dictionary during enumeration
-            var paths = _lastKnownWriteTimes.Keys.ToArray();
-            foreach (var path in paths)
+            try
             {
-                try
+                var current = ReadSnapshot(path);
+                lock (_lock)
                 {
-                    if (!File.Exists(path)) continue;
-                    var current = File.GetLastWriteTimeUtc(path);
-                    var baseline = _lastKnownWriteTimes[path];
-                    if (current > baseline.AddSeconds(1))
+                    if (!_lastKnownSnapshots.TryGetValue(path, out var latestBaseline))
+                        continue;
+
+                    if (latestBaseline == null)
                     {
-                        _lastKnownWriteTimes[path] = current;
+                        _lastKnownSnapshots[path] = current;
+                    }
+                    else if (latestBaseline.Value != current)
+                    {
+                        _lastKnownSnapshots[path] = current;
                         changed ??= [];
                         changed.Add(path);
                     }
                 }
-                catch { /* file may be temporarily inaccessible — skip this poll cycle */ }
             }
+            catch { /* server temporarily unavailable — retry on the next poll */ }
         }
 
         if (changed is { Count: > 0 })
@@ -240,6 +246,23 @@ public sealed class SharedFileWatcherService : IDisposable
             ResetDebounce();
         }
     }
+
+    private static FileSnapshot ReadSnapshot(string path)
+    {
+        if (!File.Exists(path))
+            return new FileSnapshot(false, default, 0);
+
+        var info = new FileInfo(path);
+        return new FileSnapshot(true, info.LastWriteTimeUtc, info.Length);
+    }
+
+    private static string NormalizePath(string path)
+    {
+        try { return Path.GetFullPath(path); }
+        catch { return path; }
+    }
+
+    private readonly record struct FileSnapshot(bool Exists, DateTime LastWriteUtc, long Length);
 
     private void ResetDebounce()
     {

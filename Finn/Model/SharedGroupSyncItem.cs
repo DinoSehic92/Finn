@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace Finn.Model;
 
@@ -8,6 +9,7 @@ public sealed class SharedGroupSyncItem
     public Guid ProjectId { get; set; }
     public string ProjectName { get; set; } = string.Empty;
     public string Details { get; set; } = string.Empty;
+    public List<SharedDiffEntry> DiffEntries { get; set; } = [];
     public bool IsSelected { get; set; } = true;
     public bool CanSelect { get; set; } = true;
     public string FilePath { get; set; } = string.Empty;

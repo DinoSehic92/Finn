@@ -445,15 +445,22 @@ public partial class MainViewModel
             bool identityMatches = server?.ProjectId == entry.ProjectId;
             bool linkedElsewhere = local != null && local.IsShared && local.SharedGroupId != manifest.GroupId;
             bool canSelect = server != null && identityMatches && !linkedElsewhere && revision != null;
-            string details = server == null
-                ? "Server project file is missing or could not be read."
-                : !identityMatches
-                    ? "The project file identity does not match the group index."
-                    : linkedElsewhere
-                        ? "This project is already linked to another shared group."
-                        : local == null
-                            ? "New project from server."
-                            : GetGroupPullDetails(local, server, path!, revision!);
+            var differences = new List<SharedDiffEntry>();
+            string details;
+            if (server == null)
+                details = "Server project file is missing or could not be read.";
+            else if (!identityMatches)
+                details = "The project file identity does not match the group index.";
+            else if (linkedElsewhere)
+                details = "This project is already linked to another shared group.";
+            else if (local == null)
+                details = "New project from server.";
+            else
+            {
+                differences = BuildPullDiff(local, server);
+                differences.RemoveAll(difference => difference.Category == "Placement");
+                details = GetGroupPullDetails(local, path!, revision!, differences);
+            }
 
             return new SharedGroupSyncItem
             {
@@ -463,6 +470,7 @@ public partial class MainViewModel
                 ExpectedServerRevision = revision ?? string.Empty,
                 LocalProject = local,
                 ServerProject = server,
+                DiffEntries = differences,
                 IsSelected = canSelect,
                 CanSelect = canSelect,
                 Details = details
@@ -521,8 +529,14 @@ public partial class MainViewModel
             var projectRevisions = selected
                 .GroupBy(item => item.ProjectId)
                 .ToDictionary(group => group.Key, group => group.First().ExpectedServerRevision);
+            var keepLocalEntries = selected
+                .GroupBy(item => item.ProjectId)
+                .ToDictionary(group => group.Key, group => new HashSet<(string File, string Category)>(
+                    group.SelectMany(item => item.DiffEntries)
+                        .Where(entry => entry.KeepLocal && entry.FileKey != null)
+                        .Select(entry => (entry.FileKey!, entry.Category))));
             return ApplySharedGroupManifest(manifest, rootGroup.SharedPath, selectedIds, rootGroup,
-                expectedManifestRevision, projectRevisions);
+                expectedManifestRevision, projectRevisions, keepLocalEntries);
         }
         catch (Exception ex)
         {
@@ -599,7 +613,8 @@ public partial class MainViewModel
 
     private bool ApplySharedGroupManifest(SharedGroupManifest manifest, string manifestPath,
         HashSet<Guid> selectedIds, GroupData rootGroup, string manifestRevision,
-        IReadOnlyDictionary<Guid, string>? expectedProjectRevisions = null)
+        IReadOnlyDictionary<Guid, string>? expectedProjectRevisions = null,
+        IReadOnlyDictionary<Guid, HashSet<(string File, string Category)>>? keepLocalEntries = null)
     {
         try
         {
@@ -671,7 +686,10 @@ public partial class MainViewModel
                 {
                     string? previousSharedPath = local.SharedPath;
                     local.SharedPath = snapshot.Path;
-                    if (!MergeProject(local, snapshot.Server, null, snapshot.Revision))
+                    HashSet<(string File, string Category)>? projectKeepLocal = null;
+                    if (keepLocalEntries != null && keepLocalEntries.TryGetValue(entry.ProjectId, out var selectedKeepLocal))
+                        projectKeepLocal = selectedKeepLocal;
+                    if (!MergeProject(local, snapshot.Server, projectKeepLocal, snapshot.Revision))
                     {
                         local.SharedPath = previousSharedPath;
                         failed++;
@@ -919,12 +937,9 @@ public partial class MainViewModel
         return candidate;
     }
 
-    private string GetGroupPullDetails(ProjectData local, ProjectData server, string path, string serverRevision)
+    private string GetGroupPullDetails(ProjectData local, string path, string serverRevision,
+        List<SharedDiffEntry> differences)
     {
-        var differences = BuildPullDiff(local, server);
-        if (local.SharedGroupId != null)
-            differences.RemoveAll(entry => entry.Category == "Placement");
-
         string summary = BuildPullSummary(differences);
         try
         {
